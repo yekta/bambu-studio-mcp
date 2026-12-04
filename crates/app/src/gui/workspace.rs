@@ -1,6 +1,6 @@
 //! The main window: title bar, the tab bar (Home, Prepare, Preview, Device,
 //! Project, Calibration) and the page of the selected tab.
-use super::{prepare::PreparePage, theme::*, widgets::*};
+use super::{device::DevicePage, prepare::PreparePage, theme::*, widgets::*};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -23,12 +23,14 @@ pub struct Workspace {
     _watch: Task<()>,
     pub title: SharedString,
     pub prepare: Entity<PreparePage>,
+    pub device: Entity<DevicePage>,
     focus: FocusHandle,
 }
 
 impl Workspace {
     pub fn new(ctx: bambu_ops::Ctx, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prepare = cx.new(|cx| PreparePage::new(window, cx));
+        let device = cx.new(|_| DevicePage::new());
         // Re-render whenever the session changes (an op ran, here or over the live bridge).
         let mut rx = ctx.session.subscribe();
         let watch = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -39,7 +41,7 @@ impl Workspace {
             }
         });
         let tab = ctx.session.state.read().ui.tab;
-        Self { ctx, tab, _watch: watch, title: "Untitled".into(), prepare, focus: cx.focus_handle() }
+        Self { ctx, tab, _watch: watch, title: "Untitled".into(), prepare, device, focus: cx.focus_handle() }
     }
 
     fn sync_from_session(&mut self, cx: &mut Context<Self>) {
@@ -150,6 +152,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement = match self.tab {
             Tab::Prepare | Tab::Preview => self.prepare.clone().into_any_element(),
+            Tab::Device => self.device.clone().into_any_element(),
             other => div()
                 .size_full()
                 .flex()

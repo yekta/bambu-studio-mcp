@@ -1,6 +1,7 @@
 //! The GPUI app: Bambu Studio's look and feel.
 pub mod assets;
 pub mod bridge;
+pub mod device;
 pub mod prepare;
 pub mod res;
 pub mod theme;
