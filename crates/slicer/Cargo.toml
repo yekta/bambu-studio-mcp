@@ -16,8 +16,6 @@ uuid.workspace = true
 chrono.workspace = true
 async-channel.workspace = true
 quick-xml = "0.42"
-md-5 = "0.10"
-image.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
