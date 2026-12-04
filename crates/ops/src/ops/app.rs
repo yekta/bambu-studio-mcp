@@ -73,6 +73,17 @@ pub fn ops() -> Vec<Op> {
         },
         Op {
             group: "ui",
+            verb: "dismiss",
+            summary: "Close any stray app popup (update prompt, tip, consent) that appeared on its own",
+            description: "App-initiated popups aren't triggered by a tool, so they aren't auto-answered. app_status lists them under open_dialogs; this closes them. By default it cancels/declines each; pass accept=true to accept them instead.",
+            fields: vec![opt("accept", json!({"type": "boolean"}), "Accept the dialogs (default: cancel/decline).")],
+            mutates: true,
+            destructive: false,
+            mode: Mode::App,
+            run: in_app,
+        },
+        Op {
+            group: "ui",
             verb: "screenshot",
             summary: "A screenshot of the app window, as the user sees it",
             description: "Use it to check what the user sees (dialogs, the plate, the Device tab). view_render renders just the 3D plate.",

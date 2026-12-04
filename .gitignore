@@ -5,3 +5,4 @@
 *.gcode
 /scratch/
 /node-cache/
+/tools/bambu-gui
