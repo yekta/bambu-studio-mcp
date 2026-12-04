@@ -1,108 +1,98 @@
-//! Live mode: while the app runs it serves the ops on a localhost port, so the CLI
-//! and MCP server act on the open window (the user sees every change). The port and
-//! a random token are in `app_data()/live.json`.
-use crate::{Ctx, error::OpError, registry};
+//! The connection to the running app (the forked Bambu Studio's AgentServer).
+//! Discovery: `app_data()/live.json` with port, token and pid, written by the app.
+use crate::{error::OpError, registry};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub fn discovery_file() -> PathBuf {
     bambu_core::paths::app_data().join("live.json")
 }
 
-/// Start serving (from the app). Returns once the listener is up.
-pub fn serve(ctx: Ctx) -> anyhow::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let token: String = (0..32).map(|_| format!("{:x}", rand::random::<u8>() % 16)).collect();
-    let info = json!({ "port": port, "token": token, "pid": std::process::id() });
-    let path = discovery_file();
-    std::fs::write(&path, serde_json::to_vec_pretty(&info)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    std::thread::Builder::new().name("live-bridge".into()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let ctx = ctx.clone();
-            let token = token.clone();
-            std::thread::spawn(move || {
-                let _ = handle_conn(ctx, &token, stream);
-            });
-        }
-    })?;
-    Ok(())
+fn read_discovery() -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(discovery_file()).ok()?).ok()
 }
 
-pub fn remove_discovery() {
-    if let Ok(info) = read_discovery() {
-        if info.get("pid").and_then(Value::as_u64) == Some(std::process::id() as u64) {
-            let _ = std::fs::remove_file(discovery_file());
+fn pid_alive(pid: i64) -> bool {
+    std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// The forked app bundle to launch.
+pub fn app_bundle() -> PathBuf {
+    if let Ok(p) = std::env::var("BAMBU_AGENT_APP") {
+        return PathBuf::from(p);
+    }
+    for cand in [
+        PathBuf::from("/Applications/Bambu Studio Agent.app"),
+        dirs_home().join("Applications/Bambu Studio Agent.app"),
+        dirs_home().join("Projects/bambu-agent-studio/BambuStudio/build/arm64/BambuStudio/BambuStudio.app"),
+    ] {
+        if cand.exists() {
+            return cand;
         }
     }
+    PathBuf::from("/Applications/Bambu Studio Agent.app")
 }
 
-fn handle_conn(ctx: Ctx, token: &str, stream: TcpStream) -> anyhow::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut out = stream;
-    let mut line = String::new();
-    while reader.read_line(&mut line)? > 0 {
-        let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
-        line.clear();
-        let reply = if req.get("token").and_then(Value::as_str) != Some(token) {
-            json!({ "err": OpError::new("unauthorized", "bad live token").to_json() })
-        } else {
-            let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
-            let args = req.get("args").cloned().unwrap_or(json!({}));
-            match registry::by_tool_name(tool) {
-                None => json!({ "err": OpError::new("unknown_tool", registry::unknown_tool_message(tool)).to_json() }),
-                Some(op) => match registry::run(&ctx, op, &args) {
-                    Ok(o) => json!({
-                        "ok": o.value,
-                        "images": o.images.iter().map(|i| json!({ "mime": i.mime, "b64": base64::engine::general_purpose::STANDARD.encode(&i.bytes) })).collect::<Vec<_>>(),
-                    }),
-                    Err(e) => json!({ "err": e.to_json() }),
-                },
-            }
-        };
-        serde_json::to_writer(&mut out, &reply)?;
-        out.write_all(b"\n")?;
-        out.flush()?;
-    }
-    Ok(())
+fn dirs_home() -> PathBuf {
+    std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/"))
 }
 
-fn read_discovery() -> anyhow::Result<Value> {
-    Ok(serde_json::from_slice(&std::fs::read(discovery_file())?)?)
-}
-
-/// A connection to the running app, if there is one.
-pub struct LiveClient {
+/// A connection to the running app.
+pub struct AppClient {
     token: String,
     reader: BufReader<TcpStream>,
     writer: TcpStream,
+    pub pid: i64,
 }
 
-impl LiveClient {
-    pub fn connect() -> Option<LiveClient> {
-        let info = read_discovery().ok()?;
+impl AppClient {
+    /// Connect if the app is running.
+    pub fn connect() -> Option<AppClient> {
+        let info = read_discovery()?;
+        let pid = info.get("pid").and_then(Value::as_i64).unwrap_or(0);
+        if pid > 0 && !pid_alive(pid) {
+            return None;
+        }
         let port = info.get("port")?.as_u64()? as u16;
         let token = info.get("token")?.as_str()?.to_string();
-        let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_millis(500)).ok()?;
-        Some(LiveClient { token, reader: BufReader::new(stream.try_clone().ok()?), writer: stream })
+        let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(800)).ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(900)));
+        Some(AppClient { token, reader: BufReader::new(stream.try_clone().ok()?), writer: stream, pid })
+    }
+
+    /// Launch the app and connect once its server is up.
+    pub fn launch() -> Result<AppClient, OpError> {
+        let bundle = app_bundle();
+        if !bundle.exists() {
+            return Err(OpError::new("app_missing", format!("the app is not installed at {}", bundle.display())).with_hint("Build it (scripts/build-app.sh) or set BAMBU_AGENT_APP."));
+        }
+        let _ = std::fs::remove_file(discovery_file());
+        std::process::Command::new("/usr/bin/open").arg("-n").arg(&bundle).status().map_err(|e| OpError::new("app_launch", e.to_string()))?;
+        for _ in 0..240 {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Some(c) = AppClient::connect() {
+                return Ok(c);
+            }
+        }
+        Err(OpError::new("app_launch", "the app did not start within 60 s"))
     }
 
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<registry::OpOutput, OpError> {
         let req = json!({ "token": self.token, "tool": tool, "args": args });
-        let io = |e: std::io::Error| OpError::new("live_bridge", format!("lost the connection to the app: {e}"));
-        serde_json::to_writer(&mut self.writer, &req).map_err(|e| OpError::new("live_bridge", e.to_string()))?;
-        self.writer.write_all(b"\n").map_err(io)?;
-        let mut line = String::new();
-        self.reader.read_line(&mut line).map_err(io)?;
-        let v: Value = serde_json::from_str(&line).map_err(|e| OpError::new("live_bridge", e.to_string()))?;
+        let io = |e: std::io::Error| OpError::new("app_connection", format!("lost the connection to the app: {e}"));
+        let mut line = serde_json::to_string(&req).unwrap_or_default();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).map_err(io)?;
+        let mut reply = String::new();
+        self.reader.read_line(&mut reply).map_err(io)?;
+        if reply.is_empty() {
+            return Err(OpError::new("app_connection", "the app closed the connection"));
+        }
+        let v: Value = serde_json::from_str(&reply).map_err(|e| OpError::new("app_connection", e.to_string()))?;
         if let Some(err) = v.get("err") {
             return Err(OpError {
                 code: Box::leak(err["error"].as_str().unwrap_or("failed").to_string().into_boxed_str()),

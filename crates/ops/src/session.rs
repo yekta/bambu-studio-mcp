@@ -2,7 +2,6 @@
 //! and re-renders when its revision changes; ops change it.
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -142,14 +141,3 @@ pub fn now_string() -> String {
     format!("{}", d.as_secs())
 }
 
-/// Things only the app window can do (screenshots of the window, raising it).
-pub trait UiBridge: Send + Sync {
-    /// A PNG of the app window as the user sees it.
-    fn screenshot(&self) -> anyhow::Result<Vec<u8>>;
-    /// Bring the window to the front.
-    fn raise(&self) {}
-    /// Any UI-only state worth reporting (open dialog etc.).
-    fn ui_details(&self) -> Value {
-        Value::Null
-    }
-}

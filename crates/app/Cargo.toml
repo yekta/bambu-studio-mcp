@@ -3,7 +3,7 @@ name = "bambu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Bambu Agent Studio: a Bambu Studio work-alike in Rust/GPUI, fully controllable from a CLI and MCP."
+description = "CLI and MCP server for Bambu Agent Studio (a fork of Bambu Studio) and Bambu Lab printers."
 
 [[bin]]
 name = "bambu"
@@ -12,16 +12,11 @@ path = "src/main.rs"
 [dependencies]
 bambu-core.workspace = true
 bambu-net.workspace = true
-bambu-slicer.workspace = true
-bambu-render.workspace = true
 bambu-ops.workspace = true
-gpui-kit.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 log.workspace = true
 env_logger.workspace = true
 base64 = "0.22"
-core-graphics = "0.24"
-core-foundation = "0.10"
 parking_lot.workspace = true

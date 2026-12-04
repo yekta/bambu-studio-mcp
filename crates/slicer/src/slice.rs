@@ -311,6 +311,9 @@ pub fn slice_with(
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            if opts.output_dir.is_none() {
+                let _ = std::fs::remove_dir_all(&out_dir);
+            }
             return Err(SliceError::Cancelled);
         }
         if let Some(f) = fifo_reader.as_mut() {

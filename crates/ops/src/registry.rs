@@ -46,6 +46,22 @@ impl OpOutput {
 
 pub type Handler = fn(&Ctx, &Args) -> Result<OpOutput, OpError>;
 
+/// Where an operation runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// In this process only (discovery, docs, screenshots...).
+    Local,
+    /// In the app (launched on demand): it changes what the window shows.
+    App,
+    /// In the app when it is running, else in this process (`run`).
+    AppOrLocal,
+}
+
+/// Placeholder handler for `Mode::App` ops.
+pub fn in_app(_ctx: &Ctx, _a: &Args) -> Result<OpOutput, OpError> {
+    unreachable!("App-mode ops are forwarded to the app")
+}
+
 pub struct Op {
     pub group: &'static str,
     pub verb: &'static str,
@@ -58,8 +74,8 @@ pub struct Op {
     pub mutates: bool,
     /// Destroys data or interrupts a print; such ops require `confirm: true`.
     pub destructive: bool,
-    /// Runs without the GUI too (false: needs the app's window, e.g. a window screenshot).
-    pub headless: bool,
+    /// Where it runs.
+    pub mode: Mode,
     pub run: Handler,
 }
 
@@ -186,10 +202,12 @@ pub fn unknown_tool_message(name: &str) -> String {
 pub fn run(ctx: &Ctx, op: &Op, args: &Value) -> Result<OpOutput, OpError> {
     let a = Args { op, value: args };
     a.validate()?;
-    if !op.headless && ctx.ui.is_none() {
-        return Err(OpError::new("app_not_running", format!("{} needs the Bambu Agent Studio window", op.tool_name())).with_hint("Start the app with `bambu app` (or `ui_open`), then retry."));
-    }
-    let out = (op.run)(ctx, &a)?;
+    let in_app = match op.mode {
+        Mode::Local => false,
+        Mode::App => true,
+        Mode::AppOrLocal => ctx.app_running(),
+    };
+    let out = if in_app { ctx.app_call(&op.tool_name(), args)? } else { (op.run)(ctx, &a)? };
     if op.mutates {
         ctx.session.bump();
     }

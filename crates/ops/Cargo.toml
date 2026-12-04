@@ -9,7 +9,6 @@ description = "The operation registry behind Bambu Agent Studio's GUI, CLI, MCP 
 bambu-core.workspace = true
 bambu-net.workspace = true
 bambu-slicer.workspace = true
-bambu-render.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

@@ -1,5 +1,5 @@
 //! The Prepare tab: printer / filament / process presets, settings, plates and objects.
-use crate::registry::{Args, Op, OpOutput, opt, req};
+use crate::registry::{Args, Mode, Op, OpOutput, opt, req};
 use crate::{Ctx, OpError};
 use bambu_slicer::options::{self, OptionMode};
 use bambu_slicer::presets::{PresetBundle, PresetKind};
@@ -211,7 +211,7 @@ pub fn ops() -> Vec<Op> {
             ],
             mutates: false,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: preset_list,
         },
         Op {
@@ -226,7 +226,7 @@ pub fn ops() -> Vec<Op> {
             ],
             mutates: true,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: preset_select,
         },
         Op {
@@ -237,7 +237,7 @@ pub fn ops() -> Vec<Op> {
             fields: vec![],
             mutates: false,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: filament_list,
         },
         Op {
@@ -248,7 +248,7 @@ pub fn ops() -> Vec<Op> {
             fields: vec![opt("preset", json!({"type": "string"}), "Filament preset name."), opt("color", json!({"type": "string"}), "#RRGGBB.")],
             mutates: true,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: filament_add,
         },
         Op {
@@ -259,7 +259,7 @@ pub fn ops() -> Vec<Op> {
             fields: vec![req("slot", json!({"type": "integer", "minimum": 1}), "1-based slot."), opt("preset", json!({"type": "string"}), "Filament preset name."), opt("color", json!({"type": "string"}), "#RRGGBB.")],
             mutates: true,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: filament_set,
         },
         Op {
@@ -270,7 +270,7 @@ pub fn ops() -> Vec<Op> {
             fields: vec![req("slot", json!({"type": "integer", "minimum": 1}), "1-based slot.")],
             mutates: true,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: filament_remove,
         },
         Op {
@@ -287,7 +287,7 @@ pub fn ops() -> Vec<Op> {
             ],
             mutates: false,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: settings_get,
         },
         Op {
@@ -302,7 +302,7 @@ pub fn ops() -> Vec<Op> {
             ],
             mutates: true,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: settings_set,
         },
         Op {
@@ -313,7 +313,7 @@ pub fn ops() -> Vec<Op> {
             fields: vec![opt("keys", json!({"type": "array", "items": {"type": "string"}}), "Keys to reset; all when omitted."), opt("tab", json!({"type": "string", "enum": ["process", "filament", "printer"]}), "Default: all tabs."), opt("slot", json!({"type": "integer"}), "Filament slot.")],
             mutates: true,
             destructive: false,
-            headless: true,
+            mode: Mode::AppOrLocal,
             run: settings_reset,
         },
         Op {
@@ -324,19 +324,8 @@ pub fn ops() -> Vec<Op> {
             fields: vec![req("query", json!({"type": "string"}), "Words to look for."), opt("limit", json!({"type": "integer"}), "Default 10.")],
             mutates: false,
             destructive: false,
-            headless: true,
+            mode: Mode::Local,
             run: settings_search,
-        },
-        Op {
-            group: "plate",
-            verb: "type",
-            summary: "Get or set the build plate type (Textured PEI Plate, Cool Plate, Engineering Plate, High Temp Plate...)",
-            description: "Without `bed_type`, returns the current one and the types the printer supports. Must match the plate physically on the printer.",
-            fields: vec![opt("bed_type", json!({"type": "string"}), "Plate type name.")],
-            mutates: true,
-            destructive: false,
-            headless: true,
-            run: plate_type,
         },
     ]
 }
@@ -626,6 +615,7 @@ fn settings_search(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
     Ok(json!({ "results": out }).into())
 }
 
+#[allow(dead_code)]
 fn plate_type(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
     let mut s = ctx.session.state.write();
     let bundle = s.prep.bundle()?;

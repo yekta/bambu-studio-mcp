@@ -2,7 +2,7 @@
 //! operation registry. Unless `--headless`, the first call opens the app window so
 //! the user sees what the agent does, and every call then runs in the app.
 use base64::Engine as _;
-use bambu_ops::{OpError, live::LiveClient, registry};
+use bambu_ops::{OpError, registry};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
@@ -12,7 +12,7 @@ const INSTRUCTIONS: &str = include_str!("mcp_instructions.md");
 pub fn serve(headless: bool) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
-    let mut server = Server { headless, launched: false };
+    let mut server = Server { headless };
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -37,7 +37,6 @@ pub fn serve(headless: bool) -> anyhow::Result<()> {
 
 struct Server {
     headless: bool,
-    launched: bool,
 }
 
 impl Server {
@@ -76,10 +75,6 @@ impl Server {
         let Some(op) = registry::by_tool_name(name) else {
             return tool_error(&OpError::new("unknown_tool", registry::unknown_tool_message(name)));
         };
-        if !self.headless && !self.launched && LiveClient::connect().is_none() {
-            self.launched = true;
-            let _ = launch_app_and_wait();
-        }
         match crate::cli::call(op, &args, self.headless) {
             Ok(out) => {
                 let mut content = vec![json!({ "type": "text", "text": serde_json::to_string(&out.value).unwrap_or_default() })];
@@ -113,29 +108,10 @@ pub fn tool_list() -> Vec<Value> {
                 "annotations": {
                     "readOnlyHint": !op.mutates,
                     "destructiveHint": op.destructive,
-                    "openWorldHint": op.group == "printer" || op.group == "account",
+                    "openWorldHint": matches!(op.group, "printer" | "account" | "print"),
                 },
             })
         })
         .collect()
 }
 
-/// Open the app window (detached) and wait until its live bridge answers.
-pub fn launch_app_and_wait() -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("app").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    cmd.spawn()?;
-    for _ in 0..120 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        if LiveClient::connect().is_some() {
-            return Ok(());
-        }
-    }
-    anyhow::bail!("the app did not start")
-}

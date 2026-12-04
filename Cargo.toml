@@ -13,11 +13,8 @@ rust-version = "1.90"
 bambu-core = { path = "crates/core" }
 bambu-net = { path = "crates/net" }
 bambu-slicer = { path = "crates/slicer" }
-bambu-render = { path = "crates/render" }
 bambu-ops = { path = "crates/ops" }
 
-gpui-kit = "0.7.3"
-wgpu = "29"
 glam = { version = "0.30", features = ["serde", "bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive", "rc"] }

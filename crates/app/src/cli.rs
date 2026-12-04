@@ -1,13 +1,13 @@
 //! The command line: `bambu <group> <verb> [--field value]... [--json '{...}']`,
 //! `bambu call <tool> '<json>'`, `bambu tools`. Calls go to the running app when
 //! there is one (live mode), else run in this process.
-use bambu_ops::{Ctx, OpError, Session, live::LiveClient, registry};
+use bambu_ops::{Ctx, OpError, Session, registry};
 use serde_json::{Value, json};
 
 pub fn usage() -> String {
     let mut s = String::from(
         "bambu: Bambu Studio for agents and humans.\n\n\
-         USAGE\n  bambu                      open the app (GUI)\n  bambu mcp [--headless]     run the MCP server on stdio\n  bambu <group> <verb> [--field value]... [--json '{...}']\n  bambu call <tool> ['{json args}']\n  bambu tools                every tool with its JSON schema\n  bambu <group> <verb> --help\n\nWith the app open, commands act on its window (live mode).\n\nCOMMANDS\n",
+         USAGE\n  bambu                      open the app (Bambu Studio Agent)\n  bambu mcp [--headless]     run the MCP server on stdio\n  bambu <group> <verb> [--field value]... [--json '{...}']\n  bambu call <tool> ['{json args}']\n  bambu tools                every tool with its JSON schema\n  bambu <group> <verb> --help\n\nCommands act on the app's window (opened when needed); printer commands also work without it.\n\nCOMMANDS\n",
     );
     let mut last = "";
     for op in registry::all() {
@@ -126,24 +126,21 @@ fn fail(e: &OpError) -> i32 {
 }
 
 thread_local! {
-    static HEADLESS: std::cell::RefCell<Option<Ctx>> = const { std::cell::RefCell::new(None) };
+    static CTX: std::cell::RefCell<Option<Ctx>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Run an op: in the app when it is running, else in this process.
-pub fn call(op: &registry::Op, args: &Value, never_live: bool) -> Result<registry::OpOutput, OpError> {
-    if !never_live {
-        if let Some(mut c) = LiveClient::connect() {
-            return c.call(&op.tool_name(), args);
-        }
-    }
-    HEADLESS.with(|h| {
+/// Run an op (in the app or in this process, as the op's mode says).
+pub fn call(op: &registry::Op, args: &Value, headless: bool) -> Result<registry::OpOutput, OpError> {
+    CTX.with(|h| {
         let mut h = h.borrow_mut();
         let ctx = h.get_or_insert_with(|| {
-            let ctx = Ctx::new(Session::new(), None);
+            let ctx = Ctx::new(Session::new(), !headless);
             bambu_ops::ops::init(&ctx);
-            bambu_ops::ops::prep::wait_loaded(&ctx, std::time::Duration::from_secs(30));
             ctx
         });
+        if op.mode != registry::Mode::App {
+            bambu_ops::ops::prep::wait_loaded(ctx, std::time::Duration::from_secs(30));
+        }
         registry::run(ctx, op, args)
     })
 }

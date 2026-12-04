@@ -1,6 +1,6 @@
-//! Discovery and app-level ops: ops_list / ops_describe, app_status, ui_tab, ui_screenshot.
-use crate::registry::{self, Args, Op, OpOutput, opt, req};
-use crate::{Ctx, OpError, Tab};
+//! Discovery and app-level ops.
+use crate::registry::{self, Args, Mode, Op, OpOutput, in_app, opt, req};
+use crate::{Ctx, OpError};
 use serde_json::{Value, json};
 
 pub fn ops() -> Vec<Op> {
@@ -9,11 +9,11 @@ pub fn ops() -> Vec<Op> {
             group: "ops",
             verb: "list",
             summary: "List every tool, by group, with a one-line summary",
-            description: "Use `group` to list one group in detail (with each tool's fields) or `search` to find tools by words in their names and summaries.",
-            fields: vec![opt("group", json!({"type": "string"}), "Only this group (e.g. printer, project, slice)."), opt("search", json!({"type": "string"}), "Words to look for.")],
+            description: "Use `group` to list one group with each tool's fields (required ones marked *), or `search` to find tools by words.",
+            fields: vec![opt("group", json!({"type": "string"}), "Only this group (app, ui, project, object, plate, preset, filament, settings, slice, export, view, account, printer, print)."), opt("search", json!({"type": "string"}), "Words to look for.")],
             mutates: false,
             destructive: false,
-            headless: true,
+            mode: Mode::Local,
             run: ops_list,
         },
         Op {
@@ -24,19 +24,30 @@ pub fn ops() -> Vec<Op> {
             fields: vec![req("tool", json!({"type": "string"}), "The tool name, e.g. printer_status.")],
             mutates: false,
             destructive: false,
-            headless: true,
+            mode: Mode::Local,
             run: ops_describe,
         },
         Op {
             group: "app",
             verb: "status",
-            summary: "What the app is showing and doing right now",
-            description: "Returns the tab shown, whether the app window is open (live mode), the signed-in account, the printers with a one-line state each, the open project (plates and objects), the selected presets, the last slice result and recent notices. Start here.",
+            summary: "What the app is showing and doing right now; start here",
+            description: "Returns whether the Bambu Studio Agent app is running, its tab, the signed-in Bambu account, the open project (name, unsaved changes) and the tool count. Follow with printer_list for printers and project_objects for the plate.",
             fields: vec![],
             mutates: false,
             destructive: false,
-            headless: true,
+            mode: Mode::Local,
             run: app_status,
+        },
+        Op {
+            group: "app",
+            verb: "open",
+            summary: "Open the Bambu Studio Agent app window (if it isn't running)",
+            description: "Tools that need the app open it on their own; use this to show the user the window first.",
+            fields: vec![],
+            mutates: true,
+            destructive: false,
+            mode: Mode::Local,
+            run: app_open,
         },
         Op {
             group: "ui",
@@ -46,29 +57,29 @@ pub fn ops() -> Vec<Op> {
             fields: vec![req("tab", json!({"type": "string", "enum": ["home", "prepare", "preview", "device", "project", "calibration"]}), "The tab to show.")],
             mutates: true,
             destructive: false,
-            headless: true,
-            run: ui_tab,
+            mode: Mode::App,
+            run: in_app,
         },
         Op {
             group: "ui",
-            verb: "advanced",
-            summary: "Show or hide advanced settings in the sidebar (the \"Advanced\" switch)",
-            description: "Also the default for settings_get's `advanced`.",
-            fields: vec![req("on", json!({"type": "boolean"}), "true shows advanced options.")],
+            verb: "raise",
+            summary: "Bring the app window to the front",
+            description: "",
+            fields: vec![],
             mutates: true,
             destructive: false,
-            headless: true,
-            run: ui_advanced,
+            mode: Mode::App,
+            run: in_app,
         },
         Op {
             group: "ui",
             verb: "screenshot",
             summary: "A screenshot of the app window, as the user sees it",
-            description: "Needs the app to be running. Use it to check what the user sees; `view_render` renders the 3D scene without the window.",
+            description: "Use it to check what the user sees (dialogs, the plate, the Device tab). view_render renders just the 3D plate.",
             fields: vec![],
             mutates: false,
             destructive: false,
-            headless: false,
+            mode: Mode::Local,
             run: ui_screenshot,
         },
     ]
@@ -104,49 +115,44 @@ fn ops_list(_ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
 fn ops_describe(_ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
     let name = a.str("tool")?;
     let op = registry::by_tool_name(name).ok_or_else(|| OpError::not_found(registry::unknown_tool_message(name)))?;
-    Ok(json!({ "tool": op.tool_name(), "description": op.full_description(), "input_schema": op.input_schema(), "mutates": op.mutates, "destructive": op.destructive, "needs_app_window": !op.headless }).into())
+    Ok(json!({ "tool": op.tool_name(), "description": op.full_description(), "input_schema": op.input_schema(), "changes_state": op.mutates, "needs_confirm": op.destructive, "runs_in": format!("{:?}", op.mode) }).into())
 }
-
-/// Each domain module contributes its part of `app_status` here.
-pub type StatusFn = fn(&Ctx) -> (&'static str, Value);
-pub static STATUS_PARTS: std::sync::Mutex<Vec<StatusFn>> = std::sync::Mutex::new(Vec::new());
 
 fn app_status(ctx: &Ctx, _a: &Args) -> Result<OpOutput, OpError> {
-    let s = ctx.session.state.read();
-    let mut v = json!({
-        "app_window_open": ctx.ui.is_some(),
-        "tab": s.ui.tab,
-        "notices": s.notices.iter().rev().take(8).collect::<Vec<_>>(),
-    });
-    drop(s);
-    for f in STATUS_PARTS.lock().unwrap().iter() {
-        let (k, part) = f(ctx);
-        v[k] = part;
-    }
-    if let Some(ui) = &ctx.ui {
-        let d = ui.ui_details();
-        if !d.is_null() {
-            v["window"] = d;
+    if ctx.app_running() {
+        let info = ctx.app_call("app_info", &json!({}))?.value;
+        let mut v = json!({ "app_running": true });
+        if let Value::Object(m) = info {
+            for (k, val) in m {
+                if k == "tools" {
+                    continue;
+                }
+                v[k] = val;
+            }
         }
+        return Ok(v.into());
     }
-    Ok(v.into())
+    Ok(json!({
+        "app_running": false,
+        "note": "The app opens on its own when a tool needs it (or call app_open). Printer tools work without it.",
+    })
+    .into())
 }
 
-fn ui_tab(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
-    let t = a.str("tab")?;
-    let tab = Tab::parse(t).ok_or_else(|| OpError::param("tab", "one of home, prepare, preview, device, project, calibration"))?;
-    ctx.session.state.write().ui.tab = tab;
-    Ok(json!({ "tab": tab }).into())
+fn app_open(ctx: &Ctx, _a: &Args) -> Result<OpOutput, OpError> {
+    let pid = ctx.app_open()?;
+    Ok(json!({ "app_running": true, "pid": pid }).into())
 }
 
 fn ui_screenshot(ctx: &Ctx, _a: &Args) -> Result<OpOutput, OpError> {
-    let ui = ctx.ui.as_ref().ok_or_else(|| OpError::new("app_not_running", "the app window is not open"))?;
-    let png = ui.screenshot()?;
-    Ok(OpOutput::from(json!({ "ok": true })).with_image(png, "image/png"))
-}
-
-fn ui_advanced(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
-    let on = a.bool_or("on", false)?;
-    ctx.session.state.write().ui.advanced_settings = on;
-    Ok(json!({ "advanced": on }).into())
+    let info = ctx.app_call("app_info", &json!({}))?.value;
+    let wn = info["window_number"].as_i64().filter(|n| *n > 0).ok_or_else(|| OpError::new("no_window", "the app window is not on screen"))?;
+    let path = bambu_core::paths::work_dir().join(format!("window-{}.png", std::process::id()));
+    let st = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-o", "-l", &wn.to_string()]).arg(&path).status().map_err(|e| OpError::new("failed", e.to_string()))?;
+    if !st.success() {
+        return Err(OpError::new("failed", "screencapture failed").with_hint("Screen Recording permission may be missing for this terminal/agent."));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| OpError::new("failed", e.to_string()))?;
+    let _ = std::fs::remove_file(&path);
+    Ok(OpOutput::from(json!({ "tab": info["tab"] })).with_image(bytes, "image/png"))
 }
