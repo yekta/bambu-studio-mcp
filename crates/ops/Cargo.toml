@@ -3,6 +3,20 @@ name = "bambu-ops"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "The operation registry behind Bambu Agent Studio's GUI, CLI, MCP server and live bridge."
 
 [dependencies]
 bambu-core.workspace = true
+bambu-net.workspace = true
+bambu-slicer.workspace = true
+bambu-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+base64 = "0.22"
+rand = "0.9"

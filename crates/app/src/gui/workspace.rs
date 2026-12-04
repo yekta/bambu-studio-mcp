@@ -4,18 +4,10 @@ use super::{prepare::PreparePage, theme::*, widgets::*};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Tab {
-    Home,
-    Prepare,
-    Preview,
-    Device,
-    Project,
-    Calibration,
-}
+pub use bambu_ops::Tab;
 
-impl Tab {
+pub struct TabInfo;
+impl TabInfo {
     pub const BAR: [(Tab, &'static str, &'static str); 5] = [
         (Tab::Prepare, "Prepare", "tab_3d_active"),
         (Tab::Preview, "Preview", "tab_preview_active"),
@@ -26,20 +18,51 @@ impl Tab {
 }
 
 pub struct Workspace {
+    pub ctx: bambu_ops::Ctx,
     pub tab: Tab,
+    _watch: Task<()>,
     pub title: SharedString,
     pub prepare: Entity<PreparePage>,
     focus: FocusHandle,
 }
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(ctx: bambu_ops::Ctx, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prepare = cx.new(|cx| PreparePage::new(window, cx));
-        Self { tab: Tab::Prepare, title: "Untitled".into(), prepare, focus: cx.focus_handle() }
+        // Re-render whenever the session changes (an op ran, here or over the live bridge).
+        let mut rx = ctx.session.subscribe();
+        let watch = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while rx.changed().await.is_ok() {
+                if this.update(cx, |this, cx| this.sync_from_session(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let tab = ctx.session.state.read().ui.tab;
+        Self { ctx, tab, _watch: watch, title: "Untitled".into(), prepare, focus: cx.focus_handle() }
+    }
+
+    fn sync_from_session(&mut self, cx: &mut Context<Self>) {
+        self.tab = self.ctx.session.state.read().ui.tab;
+        cx.notify();
+    }
+
+    /// Run an op from a UI action (the same path agents use), reporting failures.
+    pub fn run_op(&self, tool: &str, args: serde_json::Value) {
+        let ctx = self.ctx.clone();
+        let tool = tool.to_string();
+        std::thread::spawn(move || {
+            if let Some(op) = bambu_ops::registry::by_tool_name(&tool) {
+                if let Err(e) = bambu_ops::registry::run(&ctx, op, &args) {
+                    ctx.session.notice("error", e.message.clone());
+                }
+            }
+        });
     }
 
     pub fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.run_op("ui_tab", serde_json::json!({ "tab": tab }));
         cx.notify();
     }
 
@@ -85,7 +108,7 @@ impl Workspace {
                     .child(icon_light("tab_home_active", 22.))
                     .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Home, cx))),
             )
-            .children(Tab::BAR.iter().map(|&(t, label, icon_name)| {
+            .children(TabInfo::BAR.iter().map(|&(t, label, icon_name)| {
                 let active = t == tab;
                 div()
                     .id(SharedString::from(format!("tab-{label}")))

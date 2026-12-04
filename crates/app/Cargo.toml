@@ -21,3 +21,7 @@ serde_json.workspace = true
 serde.workspace = true
 log.workspace = true
 env_logger.workspace = true
+base64 = "0.22"
+core-graphics = "0.24"
+core-foundation = "0.10"
+parking_lot.workspace = true

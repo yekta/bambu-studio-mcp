@@ -1,5 +1,6 @@
 //! The GPUI app: Bambu Studio's look and feel.
 pub mod assets;
+pub mod bridge;
 pub mod prepare;
 pub mod res;
 pub mod theme;
@@ -20,8 +21,15 @@ pub fn run() {
             app_id: Some("com.bambu-agent-studio".into()),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(window, cx));
+        let session = bambu_ops::Session::new();
+        let ctx = bambu_ops::Ctx::new(session, Some(std::sync::Arc::new(bridge::AppBridge)));
+        bambu_ops::ops::init(&ctx);
+        if let Err(e) = bambu_ops::live::serve(ctx.clone()) {
+            log::error!("live bridge: {e:#}");
+        }
+        cx.on_app_quit(|_cx| async { bambu_ops::live::remove_discovery() }).detach();
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(ctx, window, cx));
             let fh = ws.read(cx).focus_handle(cx);
             window.defer(cx, move |window, cx| fh.focus(window, cx));
             ws

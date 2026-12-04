@@ -1,0 +1,197 @@
+//! The operation registry: every function of the app, with its JSON input schema
+//! and handler. The GUI, the CLI (`bambu <group> <verb>`), the MCP server
+//! (`bambu mcp`, tool `<group>_<verb>`) and the live bridge all run these.
+use crate::{Ctx, error::OpError};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: &'static str,
+    pub schema: Value,
+    pub required: bool,
+    pub description: &'static str,
+}
+
+pub fn req(name: &'static str, schema: Value, description: &'static str) -> Field {
+    Field { name, schema, required: true, description }
+}
+pub fn opt(name: &'static str, schema: Value, description: &'static str) -> Field {
+    Field { name, schema, required: false, description }
+}
+
+/// A PNG or JPEG image returned to agents as MCP image content.
+#[derive(Clone)]
+pub struct Image {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+}
+
+pub struct OpOutput {
+    pub value: Value,
+    pub images: Vec<Image>,
+}
+
+impl From<Value> for OpOutput {
+    fn from(value: Value) -> Self {
+        OpOutput { value, images: Vec::new() }
+    }
+}
+
+impl OpOutput {
+    pub fn with_image(mut self, bytes: Vec<u8>, mime: &'static str) -> Self {
+        self.images.push(Image { bytes, mime });
+        self
+    }
+}
+
+pub type Handler = fn(&Ctx, &Args) -> Result<OpOutput, OpError>;
+
+pub struct Op {
+    pub group: &'static str,
+    pub verb: &'static str,
+    /// One line, imperative.
+    pub summary: &'static str,
+    /// What it does, what it returns, and how it relates to the other tools.
+    pub description: &'static str,
+    pub fields: Vec<Field>,
+    /// Changes app or printer state.
+    pub mutates: bool,
+    /// Destroys data or interrupts a print; such ops require `confirm: true`.
+    pub destructive: bool,
+    /// Runs without the GUI too (false: needs the app's window, e.g. a window screenshot).
+    pub headless: bool,
+    pub run: Handler,
+}
+
+impl Op {
+    pub fn tool_name(&self) -> String {
+        format!("{}_{}", self.group, self.verb.replace('-', "_"))
+    }
+    pub fn full_description(&self) -> String {
+        if self.description.is_empty() { self.summary.to_string() } else { format!("{}\n\n{}", self.summary, self.description) }
+    }
+    pub fn input_schema(&self) -> Value {
+        let mut props = serde_json::Map::new();
+        for f in &self.fields {
+            let mut s = f.schema.clone();
+            if !f.description.is_empty() {
+                if let Some(o) = s.as_object_mut() {
+                    o.insert("description".into(), Value::String(f.description.into()));
+                }
+            }
+            props.insert(f.name.into(), s);
+        }
+        let required: Vec<&str> = self.fields.iter().filter(|f| f.required).map(|f| f.name).collect();
+        json!({ "type": "object", "properties": props, "required": required })
+    }
+}
+
+/// Typed access to one call's arguments, with errors that name the field.
+pub struct Args<'a> {
+    pub op: &'a Op,
+    pub value: &'a Value,
+}
+
+impl Args<'_> {
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.value.get(name).filter(|v| !v.is_null())
+    }
+    pub fn str(&self, name: &str) -> Result<&str, OpError> {
+        self.get(name).and_then(Value::as_str).ok_or_else(|| OpError::param(name, "required string"))
+    }
+    pub fn opt_str(&self, name: &str) -> Result<Option<&str>, OpError> {
+        match self.get(name) {
+            None => Ok(None),
+            Some(v) => v.as_str().map(Some).ok_or_else(|| OpError::param(name, "must be a string")),
+        }
+    }
+    pub fn f64(&self, name: &str) -> Result<f64, OpError> {
+        self.get(name).and_then(Value::as_f64).ok_or_else(|| OpError::param(name, "required number"))
+    }
+    pub fn opt_f64(&self, name: &str) -> Result<Option<f64>, OpError> {
+        match self.get(name) {
+            None => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| OpError::param(name, "must be a number")),
+        }
+    }
+    pub fn opt_i64(&self, name: &str) -> Result<Option<i64>, OpError> {
+        match self.get(name) {
+            None => Ok(None),
+            Some(v) => v.as_i64().map(Some).ok_or_else(|| OpError::param(name, "must be an integer")),
+        }
+    }
+    pub fn bool_or(&self, name: &str, default: bool) -> Result<bool, OpError> {
+        match self.get(name) {
+            None => Ok(default),
+            Some(v) => v.as_bool().ok_or_else(|| OpError::param(name, "must be true or false")),
+        }
+    }
+    /// For destructive ops: refuse unless `confirm: true` was passed.
+    pub fn require_confirm(&self, what: &str) -> Result<(), OpError> {
+        if self.bool_or("confirm", false)? {
+            Ok(())
+        } else {
+            Err(OpError::new("confirmation_required", format!("{what} Pass \"confirm\": true to do it.")).with_hint("Tell the user what will happen and get their OK first."))
+        }
+    }
+    pub fn validate(&self) -> Result<(), OpError> {
+        let Some(obj) = self.value.as_object() else {
+            if self.value.is_null() {
+                return Ok(());
+            }
+            return Err(OpError::new("invalid_args", "arguments must be a JSON object"));
+        };
+        for f in &self.op.fields {
+            if f.required && obj.get(f.name).map_or(true, Value::is_null) {
+                return Err(OpError::param(f.name, format!("is required. {}", f.description)));
+            }
+        }
+        for k in obj.keys() {
+            if k != "confirm" && !self.op.fields.iter().any(|f| f.name == k) {
+                let known: Vec<&str> = self.op.fields.iter().map(|f| f.name).collect();
+                return Err(OpError::param(k, format!("unknown field for {}; it takes: {}", self.op.tool_name(), known.join(", "))));
+            }
+        }
+        Ok(())
+    }
+}
+
+static REGISTRY: std::sync::OnceLock<Vec<Op>> = std::sync::OnceLock::new();
+
+pub fn all() -> &'static [Op] {
+    REGISTRY.get_or_init(crate::ops::all)
+}
+
+pub fn by_tool_name(name: &str) -> Option<&'static Op> {
+    all().iter().find(|o| o.tool_name() == name)
+}
+
+pub fn by_group_verb(group: &str, verb: &str) -> Option<&'static Op> {
+    all().iter().find(|o| o.group == group && o.verb == verb)
+}
+
+/// "Did you mean" suggestions for an unknown tool name.
+pub fn unknown_tool_message(name: &str) -> String {
+    let group = name.split('_').next().unwrap_or("");
+    let mut near: Vec<String> = all().iter().map(|o| o.tool_name()).filter(|t| t.starts_with(group) || t.contains(name)).collect();
+    near.truncate(12);
+    if near.is_empty() {
+        format!("unknown tool `{name}`; `ops_list` lists every tool")
+    } else {
+        format!("unknown tool `{name}`; did you mean one of: {}", near.join(", "))
+    }
+}
+
+/// Run an operation with JSON arguments.
+pub fn run(ctx: &Ctx, op: &Op, args: &Value) -> Result<OpOutput, OpError> {
+    let a = Args { op, value: args };
+    a.validate()?;
+    if !op.headless && ctx.ui.is_none() {
+        return Err(OpError::new("app_not_running", format!("{} needs the Bambu Agent Studio window", op.tool_name())).with_hint("Start the app with `bambu app` (or `ui_open`), then retry."));
+    }
+    let out = (op.run)(ctx, &a)?;
+    if op.mutates {
+        ctx.session.bump();
+    }
+    Ok(out)
+}
