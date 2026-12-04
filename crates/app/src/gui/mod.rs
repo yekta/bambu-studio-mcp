@@ -2,6 +2,7 @@
 pub mod assets;
 pub mod bridge;
 pub mod device;
+pub mod home;
 pub mod prepare;
 pub mod res;
 pub mod theme;

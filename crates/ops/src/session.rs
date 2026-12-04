@@ -51,8 +51,45 @@ pub struct Notice {
     pub time: String,
 }
 
+/// The signed-in Bambu account (as the Home tab shows it).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub uid: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub region: String,
+    pub avatar_url: Option<String>,
+    /// Downloaded avatar image.
+    pub avatar_path: Option<std::path::PathBuf>,
+}
+
+/// A recently opened project.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecentProject {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub thumbnail: Option<std::path::PathBuf>,
+    pub opened: String,
+}
+
+/// A model card from MakerWorld (Home › Online Models).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnlineModel {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub likes: u64,
+    pub downloads: u64,
+    pub url: String,
+    pub cover_url: Option<String>,
+    pub cover_path: Option<std::path::PathBuf>,
+}
+
 #[derive(Default)]
 pub struct State {
+    pub account: Option<AccountInfo>,
+    pub recent: Vec<RecentProject>,
+    pub online_models: Vec<OnlineModel>,
     pub ui: UiState,
     pub prep: crate::ops::prep::Prep,
     pub notices: VecDeque<Notice>,
