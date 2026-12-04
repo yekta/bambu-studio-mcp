@@ -108,13 +108,14 @@ static std::string clip(const std::string& s, size_t n = 400) {
 }
 
 static bool is_interesting_g(const std::string& m) {
-    return m.find("extrusion_cali_get") != std::string::npos || m.find("err_code") != std::string::npos ||
+    return m.find("project_file") != std::string::npos || m.find("\"stop\"") != std::string::npos ||
+           m.find("extrusion_cali_get") != std::string::npos || m.find("err_code") != std::string::npos ||
            m.find("\"security\"") != std::string::npos;
 }
 
 struct Args {
     std::string data_dir, resources, serial, ip, fake_broker, access_code;
-    std::string sd_test_file, cloud_test_file, fake_dev;
+    std::string sd_test_file, cloud_test_file, fake_dev, stop_serial, send_json;
     int seconds = 25;
     bool lan = false;
 };
@@ -136,6 +137,8 @@ int main(int argc, char** argv) {
         else if (k == "--sd-test") next(a.sd_test_file);          // start_send_gcode_to_sdcard -> fake FTP on 127.0.0.1
         else if (k == "--cloud-print-test") next(a.cloud_test_file); // start_print to an UNBOUND serial
         else if (k == "--fake-dev") next(a.fake_dev);
+        else if (k == "--stop-print") next(a.stop_serial);
+        else if (k == "--send-json") next(a.send_json);      // send a prepared print command (A1 mini ONLY)  // cancel a running print (A1 mini ONLY)
         else if (k == "--seconds") { std::string s; next(s); a.seconds = atoi(s.c_str()); }
     }
     if (const char* c = getenv("PROBE_ACCESS_CODE")) a.access_code = c;
@@ -282,7 +285,7 @@ int main(int argc, char** argv) {
                m.find("verify") != std::string::npos;
     };
 
-    if (!a.serial.empty() && !a.lan && a.fake_broker.empty()) {
+    if (!a.serial.empty() && !a.lan && a.fake_broker.empty() && a.send_json.empty() && a.stop_serial.empty()) {
         r = sym<func_set_user_selected_machine>("bambu_network_set_user_selected_machine")(agent, a.serial);
         logf("set_user_selected_machine(%s) -> %d", a.serial.c_str(), r);
         pump(10, [&] { return printer_connected.load(); });
@@ -378,6 +381,39 @@ int main(int argc, char** argv) {
                   return false;
               });
         logf("start_print -> %d", r);
+    }
+    if (!a.send_json.empty()) {
+        // Authorized start-and-cancel tests only (path 2: app-signed project_file over cloud MQTT).
+        if (a.serial != "0300AAAAAAAAAAA") { logf("refusing: --send-json is limited to the A1 mini 0300AAAAAAAAAAA"); return 7; }
+        FILE* f = fopen(a.send_json.c_str(), "rb");
+        if (!f) { logf("cannot open %s", a.send_json.c_str()); return 8; }
+        std::string payload; char buf[4096]; size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) payload.append(buf, n);
+        fclose(f);
+        if (payload.find("\"project_file\"") == std::string::npos && payload.find("\"get_version\"") == std::string::npos &&
+            payload.find("\"extrusion_cali_get\"") == std::string::npos) { logf("refusing: unexpected payload"); return 9; }
+        r = sym<func_set_user_selected_machine>("bambu_network_set_user_selected_machine")(agent, a.serial);
+        pump(10, [&] { return printer_connected.load(); });
+        r = send(agent, a.serial, pushall, 0, 0); logf("send_message(pushall) -> %d", r);
+        r = send(agent, a.serial, getver, 1, 0); logf("send_message(get_version) -> %d", r);
+        pump(9, nullptr);  // full push_status + the plugin's app-cert handshake
+        if (getenv("PROBE_ALSO_SMALL")) {
+            const std::string q = R"({"print":{"command":"extrusion_cali_get","filament_id":"","nozzle_diameter":"0.4","sequence_id":"20031"}})";
+            logf("send_message(extrusion_cali_get) -> %d", send(agent, a.serial, q, 0, 0));
+        }
+        r = send(agent, a.serial, payload, getenv("PROBE_QOS0") ? 0 : 1, 0);
+        logf("send_message(payload, %zu bytes -> %s) -> %d", payload.size(), a.serial.c_str(), r);
+        pump(a.seconds, nullptr);
+    }
+    if (!a.stop_serial.empty()) {
+        // Authorized start-and-cancel tests only: refuse anything but the user's idle A1 mini.
+        if (a.stop_serial != "0300AAAAAAAAAAA") { logf("refusing: --stop-print is limited to the A1 mini 0300AAAAAAAAAAA"); return 6; }
+        r = sym<func_set_user_selected_machine>("bambu_network_set_user_selected_machine")(agent, a.stop_serial);
+        pump(10, [&] { return printer_connected.load(); });
+        const std::string stop = R"({"print":{"command":"stop","param":"","sequence_id":"20010"}})";
+        r = send(agent, a.stop_serial, stop, 1, 0);
+        logf("send_message(stop -> %s) -> %d", a.stop_serial.c_str(), r);
+        pump(8, nullptr);
     }
     logf("done");
     fflush(stdout);

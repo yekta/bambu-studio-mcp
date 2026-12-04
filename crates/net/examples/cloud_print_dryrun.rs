@@ -17,8 +17,14 @@ async fn main() -> anyhow::Result<()> {
     println!("uploaded: {}", serde_json::to_string(&up)?);
     let detail = cloud.project(&up.project.project_id).await?;
     let mut d = detail.to_string();
-    for k in ["X-Amz-Signature=", "Signature=", "X-Amz-Credential="] {
-        while let Some(i) = d.find(k) { let j = d[i..].find(['&', '"']).map(|j| i + j).unwrap_or(d.len()); d.replace_range(i + k.len()..j, "<r>"); }
+    for k in ["Signature=", "X-Amz-Credential=", "AWSAccessKeyId=", "X-Amz-Security-Token="] {
+        let mut from = 0;
+        while let Some(off) = d[from..].find(k) {
+            let i = from + off + k.len();
+            let j = d[i..].find(['&', '"', '\\']).map(|j| i + j).unwrap_or(d.len());
+            d.replace_range(i..j, "<r>");
+            from = i + 3;
+        }
     }
     println!("project detail: {}", &d[..d.len().min(4000)]);
     let body = task_body(&req, &up);

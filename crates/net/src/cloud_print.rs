@@ -299,6 +299,27 @@ impl Cloud {
         .await
     }
 
+    /// Presigned GET URL (valid 24 h) of the file uploaded in the project's first (config) slot:
+    /// `GET /v1/iot-service/api/user/project/<pid>?profile_id=<id>` → `download_url`
+    /// (`or-cloud-model-prod/private/<model>/<profile>/origin/<name>`), plus its md5. Upload the
+    /// full print file as the config file to get a URL a printer can fetch (path 2).
+    pub async fn project_download_url(&self, project_id: &str, profile_id: &str) -> Result<(String, String)> {
+        let v = self
+            .get(&format!("/v1/iot-service/api/user/project/{}?profile_id={}", enc(project_id), enc(profile_id)))
+            .await?;
+        fn find<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+            match v {
+                Value::Object(m) => m.get(k).or_else(|| m.values().find_map(|x| find(x, k))),
+                Value::Array(a) => a.iter().find_map(|x| find(x, k)),
+                _ => None,
+            }
+        }
+        let url = find(&v, "download_url").and_then(as_string).filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Parse("no download_url in project detail".into()))?;
+        let md5 = find(&v, "download_md5").and_then(as_string).unwrap_or_default().to_uppercase();
+        Ok((url, md5))
+    }
+
     /// Project detail (`GET /v1/iot-service/api/user/project/<id>`).
     pub async fn project(&self, project_id: &str) -> Result<Value> {
         self.get(&format!("/v1/iot-service/api/user/project/{}", enc(project_id))).await

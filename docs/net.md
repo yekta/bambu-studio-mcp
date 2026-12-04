@@ -53,6 +53,60 @@ Also observed: the plugin's anti-tamper check rejects a byte-patched plugin with
 `ignore_module_cert` only affects the host-side check. The genuine app logs the same
 `certs/app_cert.pem check destination failed` error, so that error is harmless.
 
+## Cloud printing: verdict [live]
+
+**Native cloud print dispatch is impossible for these printers; a relay through the genuine,
+Bambu-signed app (or Bambu Connect) is required.** Everything up to dispatch works natively.
+
+| step | native bambu-net (`cloud_print`) | evidence |
+|---|---|---|
+| 1. `POST /v1/iot-service/api/user/project` `{"name"}` → project_id, model_id, profile_id, presigned `upload_url`, `upload_ticket` | **works** | live, 5 runs |
+| 2. `PUT <upload_url>` config 3MF, **no Content-Type**, no auth (S3 SigV2 query auth) | **works** | live |
+| 3. `PUT /v1/iot-service/api/user/notification` `{"upload":{"origin_file_name","ticket"}}`, poll `GET …?action=upload&ticket=` until `message:"success"` | **works** if the 3MF is a properly sliced project (a CLI slice with unresolved presets → 400 `"Absorb 3mf exception"`) | live |
+| 4. `GET /v1/iot-service/api/user/upload?models=<model>_<profile>_<plate>.3mf` → `urls[0].url`; `PUT` the full `.gcode.3mf` | **works** | live |
+| 5. `PATCH /v1/iot-service/api/user/project/<pid>` `{"profile_id","profile_print_3mf":[{"md5":<UPPERCASE>,"plate_idx","url"}]}` | **works** | live |
+| 5b. `GET /v1/iot-service/api/user/project/<pid>?profile_id=<id>` → `download_url` (24 h presigned GET of the first-slot upload) + `download_md5` | **works** (downloaded file md5 matched) | live |
+| 6. `POST /v1/user-service/my/task` (camelCase body, `mode:"cloud_file"`) **without** app PoP headers | HTTP **200** (`{"id":1520957050}`) on this account, **but** the cloud then dispatches an *unsigned* `project_file` with a cleartext `https://` `url`; the A1 mini (fw 01.09.00.00) rejects it: echo `err_code: 84033543` (0x05024007, no signature), HMS `0500_0400_0001_0007`, state stays `FINISH`; nothing printed | live 2026-12-04 04:36 |
+| 6'. same to an unbound serial | 403 "The client does not have access rights to the content." | live |
+| path 2: app-signed `print.project_file` (`url_enc` = RSA-PKCS#1 v1.5 blockwise to the printer cert, `md5` = file md5) sent through the **official plugin** (`send_message`) from a self-built host | **refused locally by the plugin** (`-2`), with `url_enc` and with cleartext `url`, after a completed app-cert handshake; nothing left the client. The same session signs and sends `extrusion_cali_get` (and a 1271-byte `get_version`) fine, so the plugin filters `project_file` on its generic send path | live |
+| plugin `start_print` from a self-built host | `-3140` for an unbound serial; the fork reports `-26` (`BAMBU_NETWORK_SIGNED_ERROR`) for the real printer | live / lead |
+
+Why: the cloud signs and field-encrypts its dispatch (`url_enc`, cert `service.bambulab.com`)
+only when `/my/task` carries app proof-of-possession: `x-bbl-app-certification-id:
+CN=GLOF3813734089.bambulab.com:<app cert serial>` and `x-bbl-device-security-sign` (RSA
+private-key operation over a millisecond timestamp, [community: OBN §10.5]) made with Bambu's
+**shared app private key, which lives only inside the obfuscated plugin binary**. Nothing in the
+user's data dir can produce it: `certs/` is empty and `BambuNetworkEngine.conf` (768 bytes,
+encrypted) only holds the session. The plugin also sends `X-BBL-Executable-info
+{"hash_value":"com.bambulab.bambu-studio","verify_result":"-104"}` for any host that isn't the
+genuine Bambu-signed executable, and the cloud refuses PoP from such hosts (`ttcode` 403, while
+the genuine app streamed the same camera). The printer itself rejects unsigned or unencrypted
+`project_file` (`84033543`). So the only routes are the genuine signed app (or Bambu Connect)
+acting as a relay, or LAN Developer Mode (ruled out).
+
+Capturing the genuine app's HTTPS needs root: it runs with the hardened runtime (no
+`DYLD_INSERT_LIBRARIES`), its statically linked OpenSSL 3.1.2 / libcurl trust only
+`/etc/ssl/cert.pem`, and an `OPENSSL_CONF` `system_default` section can't override the CA file
+(certificate directives are ignored there; `MinProtocol` does apply). With sudo, appending the
+mitmproxy CA to `/etc/ssl/cert.pem` temporarily would allow it.
+
+Side effects of the tests on the account: five "bambu-net dry run" / test projects in the cloud
+project list, and one print-history task (1520957050, "bambu-net native test (cancel)") that
+the printer rejected.
+
+The cloud's dispatched frame (cloud MQTT echo, secrets redacted) [live]:
+`{"print":{"command":"project_file","sequence_id":"0","param":"Metadata/plate_1.gcode","project_id":"<task>","task_id":"<task>","subtask_id":"<task>","profile_id","model_id","design_id":"0","plate_idx":"1","subtask_name","job_id":<task int>,"job_type":1,"url":"https://or-cloud-upload-prod.s3.us-west-2.amazonaws.com/users/<uid>/models/<ts>/<model>_<profile>_1.3mf?<SigV4>","md5":"<UPPER>","timelapse","bed_leveling","flow_cali","vibration_cali","layer_inspect","ams_mapping":null,"skip_objects":null,"timestamp","dev_id","use_ams","bed_temp":65,"auto_bed_leveling":2,"extrude_cali_flag":2,"nozzle_offset_cali":2,"ams_mapping2":[],"cfg":"0","extrude_cali_manual_mode":0}}`
+(unsigned variant, because no PoP was sent).
+
+## Native cloud client (`bambu_net::cloud`) [live]
+
+Read paths work with the user's token and the official header set: `Cloud::load_saved`,
+`login_password` / `send_email_code` / `login_code` / `login_tfa` (mock-tested only),
+`profile`, `uid`, `devices`, `print_status`, `firmware`, `tasks`, `task`, `presets`, `preset`,
+`hms_database`. Cloud MQTT works natively for reading: `us.mqtt.bambulab.com:8883`, TLS with
+public roots, username `u_<uid>`, password = token, subscribe `device/<sn>/report`, publish
+`pushall` (examples `cloud_check`, `cloud_watch`).
+
 ## Cloud HTTP API [capture][live]
 
 Host `https://api.bambulab.com` (China: `api.bambulab.cn`); MQTT `us.mqtt.bambulab.com:8883` /
