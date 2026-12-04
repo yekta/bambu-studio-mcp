@@ -660,29 +660,56 @@ impl Registry {
     pub fn is_empty(&self) -> bool {
         self.options.is_empty()
     }
-    /// Case-insensitive search in key, labels, category and tooltip; best
-    /// matches (key/label) first.
+    /// Case-insensitive search over labels, keys, category and tooltip.
+    ///
+    /// Ranking: exact key/label match; the whole phrase in the label (at a
+    /// word start, then anywhere); every query word in the label; the phrase
+    /// in the key (spaces match `_`); the phrase in the category; the phrase
+    /// in the tooltip; every word in the tooltip. Ties prefer simple-mode
+    /// options over advanced/develop ones, then shorter labels, then the key.
     pub fn search(&self, query: &str) -> Vec<&OptionDef> {
-        let q = query.to_lowercase();
-        let mut scored: Vec<(u8, &OptionDef)> = self
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return vec![];
+        }
+        let q_key = q.replace(' ', "_");
+        let words: Vec<&str> = q.split_whitespace().collect();
+        let mut scored: Vec<(u8, OptionMode, usize, &OptionDef)> = self
             .options
             .values()
             .filter_map(|o| {
-                let in_ = |s: &Option<String>| s.as_deref().map(|s| s.to_lowercase().contains(&q)).unwrap_or(false);
-                let score = if o.key == q {
+                let labels: Vec<String> =
+                    [&o.label, &o.full_label].iter().filter_map(|s| s.as_deref()).map(|s| s.to_lowercase()).collect();
+                let at_word_start = |l: &str| {
+                    l.match_indices(&q).any(|(i, _)| i == 0 || !l.as_bytes()[i - 1].is_ascii_alphanumeric())
+                };
+                let tooltip = o.tooltip.as_deref().unwrap_or("").to_lowercase();
+                let category = o.category.as_deref().unwrap_or("").to_lowercase();
+                let score = if o.key == q || o.key == q_key || labels.iter().any(|l| *l == q) {
                     0
-                } else if o.key.contains(&q) || in_(&o.label) || in_(&o.full_label) {
+                } else if labels.iter().any(|l| at_word_start(l)) {
                     1
-                } else if in_(&o.category) || in_(&o.tooltip) {
+                } else if labels.iter().any(|l| l.contains(&q)) {
                     2
+                } else if words.len() > 1 && labels.iter().any(|l| words.iter().all(|w| l.contains(w))) {
+                    3
+                } else if o.key.contains(&q_key) {
+                    4
+                } else if category.contains(&q) {
+                    5
+                } else if tooltip.contains(&q) {
+                    6
+                } else if words.len() > 1 && words.iter().all(|w| tooltip.contains(w) || o.key.contains(w)) {
+                    7
                 } else {
                     return None;
                 };
-                Some((score, o))
+                let label_len = labels.first().map(|l| l.len()).unwrap_or(o.key.len());
+                Some((score, o.mode, label_len, o))
             })
             .collect();
-        scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.key.cmp(&b.1.key)));
-        scored.into_iter().map(|(_, o)| o).collect()
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.key.cmp(&b.3.key)));
+        scored.into_iter().map(|(_, _, _, o)| o).collect()
     }
     /// The default value of `key` in config form.
     pub fn default_value(&self, key: &str) -> Option<&ConfigValue> {
@@ -726,6 +753,16 @@ mod tests {
         assert!(seam.validate(&"bogus".into()).is_err());
         assert!(r.get("nozzle_diameter").unwrap().ty.is_vector());
         assert!(!r.preset_keys.print.is_empty());
+    }
+
+    #[test]
+    fn search_ranking() {
+        let r = registry();
+        let res = r.search("infill density");
+        assert_eq!(res[0].key, "sparse_infill_density", "{:?}", res.iter().take(5).map(|o| &o.key).collect::<Vec<_>>());
+        assert_eq!(r.search("layer_height")[0].key, "layer_height");
+        assert_eq!(r.search("Layer height")[0].key, "layer_height");
+        assert!(r.search("").is_empty());
     }
 
     #[test]
