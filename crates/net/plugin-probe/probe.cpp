@@ -71,6 +71,14 @@ typedef int (*func_start_print)(void* agent, PrintParams params, OnUpdateStatusF
 typedef int (*func_start_send_gcode_to_sdcard)(void* agent, PrintParams params, OnUpdateStatusFn update_fn,
                                                WasCancelledFn cancel_fn, OnWaitFn wait_fn);
 
+
+// State-changing probes only target the printer named in BAMBU_TEST_SERIAL (never a hard-coded one).
+static bool test_serial_allowed(const std::string &serial)
+{
+    const char *allowed = std::getenv("BAMBU_TEST_SERIAL");
+    return allowed && *allowed && serial == allowed;
+}
+
 static void* g_lib = nullptr;
 static auto t0 = std::chrono::steady_clock::now();
 
@@ -322,7 +330,7 @@ int main(int argc, char** argv) {
         auto colon = a.fake_broker.find(':');
         std::string host = a.fake_broker.substr(0, colon);
         if (host != "127.0.0.1" && host != "localhost") { logf("refusing: fake broker must be on localhost"); return 4; }
-        std::string fake_serial = a.serial.empty() ? "0300AAAAAAAAAAA" : a.serial;
+        std::string fake_serial = a.serial.empty() ? "00000000000TEST" : a.serial;
         auto cp = sym<func_connect_printer>("bambu_network_connect_printer");
         r = cp(agent, fake_serial, host, "bblp", "00000000", false);
         logf("connect_printer(fake %s, no ssl) -> %d", host.c_str(), r);
@@ -384,7 +392,7 @@ int main(int argc, char** argv) {
     }
     if (!a.send_json.empty()) {
         // Authorized start-and-cancel tests only (path 2: app-signed project_file over cloud MQTT).
-        if (a.serial != "0300AAAAAAAAAAA") { logf("refusing: --send-json is limited to the A1 mini 0300AAAAAAAAAAA"); return 7; }
+        if (!test_serial_allowed(a.serial)) { logf("refusing: --send-json only targets the printer in BAMBU_TEST_SERIAL"); return 7; }
         FILE* f = fopen(a.send_json.c_str(), "rb");
         if (!f) { logf("cannot open %s", a.send_json.c_str()); return 8; }
         std::string payload; char buf[4096]; size_t n;
@@ -407,7 +415,7 @@ int main(int argc, char** argv) {
     }
     if (!a.stop_serial.empty()) {
         // Authorized start-and-cancel tests only: refuse anything but the user's idle A1 mini.
-        if (a.stop_serial != "0300AAAAAAAAAAA") { logf("refusing: --stop-print is limited to the A1 mini 0300AAAAAAAAAAA"); return 6; }
+        if (!test_serial_allowed(a.stop_serial)) { logf("refusing: --stop-print only targets the printer in BAMBU_TEST_SERIAL"); return 6; }
         r = sym<func_set_user_selected_machine>("bambu_network_set_user_selected_machine")(agent, a.stop_serial);
         pump(10, [&] { return printer_connected.load(); });
         const std::string stop = R"({"print":{"command":"stop","param":"","sequence_id":"20010"}})";

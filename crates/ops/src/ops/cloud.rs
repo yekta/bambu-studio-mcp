@@ -244,8 +244,8 @@ fn print_cloud(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
     let close_dialog = || {
         click(&helper, dlg.x + 16.0, dlg.y + 16.0); // the dialog's close button
     };
-    // Exact line matches only: printer names can be prefixes of each other ("printer" vs
-    // "printer-mini"), so a substring check could send to the wrong printer.
+    // Exact line matches only: one printer's name can be a prefix of another's, so a
+    // substring check could send to the wrong printer.
     let model = target["model"].as_str().unwrap_or("").to_string();
     let lines: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     let name_ok = !name.is_empty() && lines.iter().any(|l| norm(l) == norm(&name));

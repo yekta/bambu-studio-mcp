@@ -54,7 +54,7 @@ A full cloud print was dispatched and verified end to end:
 2. The genuine signed Bambu Studio opened it and dispatched it **over the Bambu cloud** —
    "Sending print job through cloud service" completed with **no signature error** (the thing that
    blocks our fork does not block the signed app).
-3. The A1 mini (idle, serial 0300AAAAAAAAAAA) received the job and entered calibration (layer 0).
+3. The idle test printer received the job and entered calibration (layer 0).
 4. Cancelled during calibration — nothing extruded, plate clean (printer went to FAILED/idle).
 
 So **cloud printing by an agent works today**: our CLI/MCP does all the prep and slicing; the one
@@ -73,7 +73,7 @@ done by the user or by an agent with vision/computer-use (demonstrated).
 ## Update (2026-12-04 12:55): one-call cloud print and print control, both verified live
 - `print_cloud {printer, confirm}`: slices + exports in our app, opens the file in the signed
   Bambu Studio, presses Print plate, OCRs the Send dialog and requires an EXACT match of the
-  printer name line and the model line (names can be prefixes: "printer" vs "printer-mini"),
+  printer name line and the model line (one printer's name can be a prefix of another's),
   presses Send, watches the upload, confirms the job on the printer, closes the signed app.
   Verified: A1 mini job started in ~30 s.
 - `printer_control {id, action: pause|resume|stop, confirm}`: tries our app first. CORRECTION:

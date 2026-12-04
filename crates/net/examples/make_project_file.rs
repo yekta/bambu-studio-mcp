@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
     let cloud = Cloud::load_saved().ok_or_else(|| anyhow::anyhow!("no session"))?;
     let name = std::path::Path::new(file).file_name().unwrap().to_string_lossy().to_string();
     let req: CloudPrintRequest = serde_json::from_value(serde_json::json!({
-        "device_id": "0300AAAAAAAAAAA", "file": file, "title": "bambu-net path2 test (cancel)"}))?;
+        "device_id": std::env::var("BAMBU_TEST_SERIAL").expect("set BAMBU_TEST_SERIAL to the test printer"), "file": file, "title": "bambu-net path2 test (cancel)"}))?;
     let up = cloud.upload_print(&req, None).await?; // config slot = full file
     let (url, md5) = cloud.project_download_url(&up.project.project_id, &up.project.profile_id).await?;
     anyhow::ensure!(md5 == up.md5, "download md5 {md5} != file md5 {}", up.md5);

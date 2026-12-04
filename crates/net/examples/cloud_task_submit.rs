@@ -1,6 +1,6 @@
 //! Native cloud print dispatch test (POST /v1/user-service/my/task without app PoP headers).
 //! Limited to the user's A1 mini for an authorized start-and-cancel test; refuses if busy.
-//!   cargo run -p bambu-net --example cloud_task_submit -- <file.gcode.3mf> 0300AAAAAAAAAAA
+//!   BAMBU_TEST_SERIAL=<serial> cargo run -p bambu-net --example cloud_task_submit -- <file.gcode.3mf> <serial>
 use bambu_net::cloud::Cloud;
 use bambu_net::cloud_print::{CloudPrintRequest, task_body};
 
@@ -8,7 +8,8 @@ use bambu_net::cloud_print::{CloudPrintRequest, task_body};
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let (file, serial) = (&args[1], &args[2]);
-    anyhow::ensure!(serial == "0300AAAAAAAAAAA", "this test is limited to the A1 mini 0300AAAAAAAAAAA");
+    let allowed = std::env::var("BAMBU_TEST_SERIAL").unwrap_or_default();
+    anyhow::ensure!(!allowed.is_empty() && *serial == allowed, "this test only targets the printer in BAMBU_TEST_SERIAL");
     let cloud = Cloud::load_saved().ok_or_else(|| anyhow::anyhow!("no session"))?;
     let dev = cloud.devices().await?.into_iter().find(|d| &d.dev_id == serial).ok_or_else(|| anyhow::anyhow!("not bound"))?;
     anyhow::ensure!(dev.online && dev.print_status != "RUNNING", "printer busy/offline: {:?}", dev.print_status);

@@ -6,14 +6,9 @@ capture of the official app 02.09.02.62 (plugin 02.09.02.50), **[src]** Bambu St
 v02.09.02.62, **[plugin]** strings/behaviour of `libbambu_networking.dylib`, **[community]**
 OpenBambuAPI / ha-bambulab / open-bamboo-networking (unverified unless also tagged otherwise).
 
-## The user's printers [live]
+## Printers [live]
 
-| serial | model (from `get_version` `ota.product_name` + serial prefix) | cloud name | LAN IP (2026-12-04) | firmware |
-|---|---|---|---|---|
-| 0300AAAAAAAAAAA | **A1 mini** (N1, prefix 030) | printer-mini | 192.0.2.10 | 01.09.00.00 |
-| 0391AAAAAAAAAAA | **A1** (N2S, prefix 039), AMS Lite | printer | 192.0.2.11 | 01.09.00.00 |
-
-(The task brief had the two models swapped; the printers and the cloud agree on the above.)
+The model comes from `get_version` `ota.product_name` and the serial prefix (`crates/net/src/model.rs`); `printer_list` reports every printer's serial, name, model and LAN IP live.
 
 ## Official plugin from a self-built host (`crates/net/plugin-probe`) [live]
 
