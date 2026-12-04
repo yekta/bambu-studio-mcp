@@ -3,8 +3,11 @@
 use crate::registry::Op;
 
 pub mod app;
+pub mod calib;
 pub mod cloud;
 pub mod device;
+pub mod model;
+pub mod paint;
 pub mod prep;
 pub mod project;
 
@@ -15,6 +18,9 @@ pub fn all() -> Vec<Op> {
     v.extend(prep::ops());
     v.extend(device::ops());
     v.extend(cloud::ops());
+    v.extend(paint::ops());
+    v.extend(model::ops());
+    v.extend(calib::ops());
     v
 }
 
