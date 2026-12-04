@@ -39,6 +39,7 @@ fn tray_field() -> Field {
 fn calib_params() -> Vec<Field> {
     vec![
         opt("method", json!({"type": "string", "enum": ["auto", "manual"]}), "flow_dynamics / flow_rate: auto = the printer measures it itself (printers with a lidar / force sensor; nothing to read off a print), manual = print a test model and pick the best result. Default: auto when supported."),
+        opt("pa_method", json!({"type": "string", "enum": ["line", "pattern"]}), "flow_dynamics manual: print PA lines (default) or the PA pattern, as the wizard's method choice."),
         opt("pass", json!({"type": "integer", "enum": [1, 2]}), "flow_rate manual: 1 = coarse (-20%..+5%), 2 = fine (needs `flow_ratio`, the coarse result)."),
         opt("flow_ratio", json!({"type": "number"}), "flow_rate pass 2: the current/coarse flow ratio to refine (0-2)."),
         opt("start", json!({"type": "number"}), "Range start: K value (pa_* / flow_dynamics manual, default 0), °C (temperature, the hottest block), mm³/s (max_volumetric_speed, default 5), mm (retraction, default 0), mm/s (vfa, default 40)."),
@@ -52,7 +53,11 @@ fn calib_params() -> Vec<Field> {
 }
 
 pub fn ops() -> Vec<Op> {
-    let mut prepare_fields = vec![calib_type(), printer_opt(), tray_field()];
+    let mut prepare_fields = vec![
+        calib_type(),
+        req("id", json!({"type": "string"}), "Printer serial (id from printer_list): the calibration is built for this printer (its model, nozzle and loaded filament). Nothing is sent to it."),
+        tray_field(),
+    ];
     prepare_fields.extend(calib_params());
     prepare_fields.push(opt("slice", json!({"type": "boolean"}), "Also slice the generated plate and return print time / filament (default false)."));
     prepare_fields.push(confirm("Needed when the current project has unsaved changes: the calibration replaces the project in the Prepare tab."));
@@ -85,7 +90,7 @@ pub fn ops() -> Vec<Op> {
             "calib",
             "start",
             "Start a calibration on the printer (the Calibration tab's Start button)",
-            "Same code path as the wizard's start: builds the calibration exactly as the Calibration tab does (presets, tray, parameters), runs its pre-checks (printer idle, connected, storage, nozzle and filament match), then generates, slices and sends the calibration job (manual: a test print; auto: the printer's own measurement). Use dry_run first and show the user the plan; then confirm=true. Results: calib_results; save them with calib_apply. Note: Bambu's plugin refuses cloud print jobs from this (unsigned) app (error -26), so manual calibration prints can only go to LAN-mode printers; auto calibration commands work over the cloud.",
+            "Same code path as the wizard's start: builds the calibration exactly as the Calibration tab does (presets, tray, parameters), runs its pre-checks (printer idle, connected, storage, nozzle and filament match), then generates, slices and sends the calibration job (manual: a test print; auto: the printer's own measurement). Use dry_run first and show the user the plan; then confirm=true. Results: calib_results; save them with calib_apply. Note: Bambu's plugin refuses cloud print jobs from this (unsigned) app (error -26) and also refuses print-control commands (-2), so a calibration start from here is expected to be refused for cloud printers; dry_run still shows the full plan.",
             start_fields,
             true,
             true,
@@ -112,7 +117,7 @@ pub fn ops() -> Vec<Op> {
             "flow_dynamics: saves a K value to the printer's flow dynamics table under `name` for the filament/nozzle (as the wizard's Save / the history's New/Edit), optionally also selecting it for an AMS tray (`tray`); `delete_index` removes a history entry instead. flow_rate / max_volumetric_speed: saves a new filament preset `name` based on `filament_preset` with the new filament_flow_ratio / filament_max_volumetric_speed (as the wizard's save page; user presets sync to the Bambu cloud). Use dry_run to see exactly what would be written. Needs confirm.",
             vec![
                 req("type", json!({"type": "string", "enum": ["flow_dynamics", "flow_rate", "max_volumetric_speed"]}), "Which result to save."),
-                opt("id", json!({"type": "string"}), "Printer serial (required for flow_dynamics; for presets it picks the nozzle/filament defaults)."),
+                req("id", json!({"type": "string"}), "Printer serial (id from printer_list). flow_dynamics writes to it; for presets it picks the nozzle variant and the tray's filament."),
                 opt("name", json!({"type": "string"}), "flow_dynamics: the K profile name; presets: the new preset name."),
                 opt("k", json!({"type": "number"}), "flow_dynamics: the K value (0-2)."),
                 opt("n", json!({"type": "number"}), "flow_dynamics: the N coefficient (default 0)."),
@@ -296,7 +301,8 @@ fn chrono_parse(s: &str) -> Option<i64> {
 }
 
 fn task_json(t: &bambu_net::cloud::CloudTask, raw: bool) -> Value {
-    let duration = secs_between(&t.start_time, &t.end_time);
+    // While printing, endTime is only the last update.
+    let duration = if t.status == 4 { None } else { secs_between(&t.start_time, &t.end_time) };
     let mut v = json!({
         "id": t.id,
         "title": t.title,
@@ -304,7 +310,7 @@ fn task_json(t: &bambu_net::cloud::CloudTask, raw: bool) -> Value {
         "status": status_name(t.status),
         "status_code": t.status,
         "start_time": t.start_time,
-        "end_time": if t.end_time.is_empty() || t.end_time.starts_with("0001") { Value::Null } else { json!(t.end_time) },
+        "end_time": if t.status == 4 || t.end_time.is_empty() || t.end_time.starts_with("0001") { Value::Null } else { json!(t.end_time) },
         "duration_s": duration,
         "estimated_s": t.cost_time,
         "weight_g": (t.weight * 100.0).round() / 100.0,
