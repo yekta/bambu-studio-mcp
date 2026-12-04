@@ -18,9 +18,11 @@
 
 pub mod condition;
 pub mod config;
+pub mod io;
 pub mod options;
 pub mod presets;
 pub mod project;
+pub mod settings;
 
 pub use config::{Config, ConfigValue};
 pub use presets::{Preset, PresetBundle, PresetKind, PresetSource, PrinterModel};
