@@ -141,6 +141,7 @@ pub fn call(op: &registry::Op, args: &Value, never_live: bool) -> Result<registr
         let ctx = h.get_or_insert_with(|| {
             let ctx = Ctx::new(Session::new(), None);
             bambu_ops::ops::init(&ctx);
+            bambu_ops::ops::prep::wait_loaded(&ctx, std::time::Duration::from_secs(30));
             ctx
         });
         registry::run(ctx, op, args)

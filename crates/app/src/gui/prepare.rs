@@ -7,37 +7,144 @@ use gpui_kit::*;
 pub const SIDEBAR_W: f32 = 420.;
 
 pub struct PreparePage {
-    pub printer_name: SharedString,
-    pub plate_type: SharedString,
-    pub nozzle: SharedString,
-    pub flow: SharedString,
-    pub filaments: Vec<(SharedString, Rgba)>,
-    pub process: SharedString,
+    pub ctx: bambu_ops::Ctx,
     pub process_tab: usize,
-    pub advanced: bool,
-    pub objects: usize,
+}
+
+/// What the sidebar shows, read from the session on each render.
+struct SidebarVm {
+    printer_model: String,
+    cover: Option<std::path::PathBuf>,
+    plate_type: String,
+    bed_size: f32,
+    nozzle: String,
+    filaments: Vec<(String, Rgba, bool)>,
+    process: String,
+    advanced: bool,
+    objects: usize,
+    groups: Vec<(String, String, Vec<OptRow>)>,
+    pages: Vec<String>,
+}
+
+struct OptRow {
+    key: String,
+    label: String,
+    value: String,
+    unit: Option<String>,
+    kind: OptKind,
+    modified: bool,
+}
+
+enum OptKind {
+    Bool(bool),
+    Enum,
+    Text,
+}
+
+fn bed_image_base(bed: &str) -> &'static str {
+    match bed {
+        "Cool Plate" => "bed_cool",
+        "Engineering Plate" => "bed_engineering",
+        "High Temp Plate" => "bed_high_templ",
+        "Supertack Plate" => "bed_cool_supertack",
+        _ => "bed_texture",
+    }
+}
+
+fn short_bed_name(bed: &str) -> String {
+    bed.replace(" Plate", "").replace("Textured PEI", "Textured PEI Plate")
 }
 
 impl PreparePage {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self {
-            printer_name: "Bambu Lab A1".into(),
-            plate_type: "Textured PEI Plate".into(),
-            nozzle: "0.4".into(),
-            flow: "Standard".into(),
-            filaments: vec![("PLA Basic".into(), c(0x00AE42))],
-            process: "0.20mm Standard @BBL A1".into(),
-            process_tab: 0,
-            advanced: false,
-            objects: 0,
-        }
+    pub fn new(ctx: bambu_ops::Ctx, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        Self { ctx, process_tab: 0 }
     }
 
     pub fn has_objects(&self) -> bool {
-        self.objects > 0
+        !self.ctx.session.state.read().prep.project.objects.is_empty()
     }
 
-    fn render_printer_section(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn vm(&self) -> SidebarVm {
+        use bambu_slicer::options::{self, OptionMode, OptionType};
+        use bambu_slicer::presets::PresetKind;
+        let s = self.ctx.session.state.read();
+        let p = &s.prep.project;
+        let bundle = s.prep.bundle.clone();
+        let model = bundle.as_ref().and_then(|b| b.model_of(&p.printer).cloned());
+        let printer_model = model.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| p.printer.replace(" 0.4 nozzle", ""));
+        let pcfg = bundle.as_ref().and_then(|b| b.get(PresetKind::Machine, &p.printer)).map(|x| x.config.clone());
+        let nozzle = pcfg.as_ref().and_then(|c| c.str_at("nozzle_diameter", 0)).unwrap_or("0.4").to_string();
+        let bed_size = p.bed.size().x as f32;
+        let filaments = p
+            .filaments
+            .iter()
+            .map(|f| {
+                let alias = bundle.as_ref().and_then(|b| b.get(PresetKind::Filament, &f.preset)).map(|x| x.alias.clone()).unwrap_or_else(|| f.preset.clone());
+                let bambu = alias.starts_with("Bambu ");
+                (alias.trim_start_matches("Bambu ").to_string(), super::theme::hex(&f.colour), bambu)
+            })
+            .collect();
+        let advanced = s.ui.advanced_settings;
+        let layout = options::layout();
+        let pages_l = layout.tab("process");
+        let reg = options::registry();
+        // Like the official sidebar, hide pages with nothing to show in the current mode.
+        let visible: Vec<&options::LayoutPage> = pages_l
+            .iter()
+            .filter(|pg| pg.groups.iter().flat_map(|g| g.lines.iter()).flat_map(|l| l.options.iter()).any(|o| reg.get(&o.key).is_some_and(|d| advanced || d.mode == OptionMode::Simple)))
+            .collect();
+        let pages: Vec<String> = visible.iter().map(|p| p.title.clone()).collect();
+        let mut groups = Vec::new();
+        if let (Some(pg), Ok((cfg, ov))) = (visible.get(self.process_tab.min(visible.len().saturating_sub(1))), bambu_ops::ops::prep::effective_config(&s.prep, PresetKind::Process, 1)) {
+            for g in &pg.groups {
+                let mut rows = Vec::new();
+                for line in &g.lines {
+                    for o in &line.options {
+                        let Some(d) = reg.get(&o.key) else { continue };
+                        if !(advanced || d.mode == OptionMode::Simple) {
+                            continue;
+                        }
+                        let raw = cfg.get(&o.key).and_then(|v| v.first().map(String::from)).unwrap_or_default();
+                        let kind = match d.ty.scalar() {
+                            OptionType::Bool => OptKind::Bool(raw == "1" || raw == "true"),
+                            OptionType::Enum => OptKind::Enum,
+                            _ => OptKind::Text,
+                        };
+                        let value = match kind {
+                            OptKind::Enum => d.enum_label(&raw).unwrap_or(&raw).to_string(),
+                            _ => raw,
+                        };
+                        rows.push(OptRow {
+                            key: o.key.clone(),
+                            label: o.label.clone().or(d.label.clone()).unwrap_or_else(|| o.key.clone()),
+                            value,
+                            unit: o.sidetext.clone().or(d.sidetext.clone()).filter(|u| !u.is_empty()),
+                            kind,
+                            modified: ov.has(&o.key),
+                        });
+                    }
+                }
+                if !rows.is_empty() {
+                    groups.push((g.title.clone().unwrap_or_default(), g.icon.clone().unwrap_or_default(), rows));
+                }
+            }
+        }
+        SidebarVm {
+            printer_model,
+            cover: model.as_ref().and_then(|m| m.cover_image.clone()),
+            plate_type: p.project_config.str("curr_bed_type").unwrap_or("Textured PEI Plate").to_string(),
+            bed_size,
+            nozzle,
+            filaments,
+            process: p.process.clone(),
+            advanced,
+            objects: p.objects.len(),
+            groups,
+            pages,
+        }
+    }
+
+    fn render_printer_section(&self, vm: &SidebarVm, _cx: &mut Context<Self>) -> impl IntoElement {
         let card = |id: &'static str| {
             div()
                 .id(id)
@@ -68,22 +175,22 @@ impl PreparePage {
                         card("printer-card")
                             .w(px(211.))
                             .gap(px(10.))
-                            .child(img(super::res::printer_cover(&self.printer_name)).size(px(46.)))
-                            .child(h_row().gap(px(6.)).child(chevron_down()).child(div().text_size(px(13.)).text_color(TEXT).child(self.printer_name.clone()))),
+                            .child(img(vm.cover.clone().unwrap_or_else(|| super::res::printer_cover(&vm.printer_model))).size(px(46.)))
+                            .child(h_row().gap(px(6.)).child(chevron_down()).child(div().text_size(px(13.)).text_color(TEXT).child(vm.printer_model.clone()))),
                     )
                     .child(
                         card("plate-card")
                             .w(px(95.))
                             .gap(px(8.))
                             .relative()
-                            .child(img(super::res::bed_image("bed_texture", 256.)).size(px(46.)))
+                            .child(img(super::res::bed_image(bed_image_base(&vm.plate_type), vm.bed_size)).size(px(46.)))
                             .child(
                                 h_row()
                                     .w_full()
                                     .gap(px(4.))
                                     .px(px(8.))
                                     .child(chevron_down())
-                                    .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(13.)).text_color(TEXT).text_ellipsis().whitespace_nowrap().child(self.plate_type.clone())),
+                                    .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(13.)).text_color(TEXT).text_ellipsis().whitespace_nowrap().child(short_bed_name(&vm.plate_type))),
                             )
                             .child(div().absolute().top(px(5.)).right(px(5.)).child(icon("help", 14.))),
                     )
@@ -114,15 +221,15 @@ impl PreparePage {
                         h_row()
                             .gap(px(6.))
                             .child(div().text_size(px(13.)).text_color(TEXT).child("Diameter"))
-                            .child(combo_box("nozzle-dia", self.nozzle.clone(), Some(122.)))
+                            .child(combo_box("nozzle-dia", vm.nozzle.clone(), Some(122.)))
                             .child(div().w(px(4.)))
                             .child(div().text_size(px(13.)).text_color(TEXT).child("Flow"))
-                            .child(combo_box("nozzle-flow", self.flow.clone(), Some(140.))),
+                            .child(combo_box("nozzle-flow", "Standard", Some(140.))),
                     ),
             )
     }
 
-    fn render_filament_section(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_filament_section(&self, vm: &SidebarVm, _cx: &mut Context<Self>) -> impl IntoElement {
         v_col()
             .child(
                 section_header("hdr-filaments", "Project Filaments")
@@ -140,7 +247,7 @@ impl PreparePage {
                     .child(icon("add_filament", 16.))
                     .child(icon("delete_filament", 16.)),
             )
-            .children(self.filaments.iter().enumerate().map(|(i, (name, color))| {
+            .children(vm.filaments.iter().enumerate().map(|(i, (name, color, bambu))| {
                 h_row()
                     .h(px(36.))
                     .px(px(11.))
@@ -160,15 +267,15 @@ impl PreparePage {
                     .child(
                         combo_box(SharedString::from(format!("fil-{i}")), name.clone(), Some(136.))
                             .h(px(28.))
-                            .child(icon("menu_filament", 1.).hidden()),
+                            .when(*bambu, |d| d.child(icon("bambu_mark", 1.).hidden())),
                     )
                     .child(icon("dot", 18.))
             }))
             .child(div().h(px(8.)))
     }
 
-    fn render_process_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = ["Quality", "Strength", "Support", "Others"];
+    fn render_process_section(&self, vm: &SidebarVm, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = vm.pages.clone();
         let sel = self.process_tab;
         v_col()
             .flex_1()
@@ -190,9 +297,10 @@ impl PreparePage {
                         div()
                             .id("advanced-switch")
                             .cursor_pointer()
-                            .child(switch_look(self.advanced))
+                            .child(switch_look(vm.advanced))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.advanced = !this.advanced;
+                                let on = !this.ctx.session.state.read().ui.advanced_settings;
+                                run_op(&this.ctx, "ui_advanced", serde_json::json!({ "on": on }));
                                 cx.notify();
                             })),
                     )
@@ -203,7 +311,7 @@ impl PreparePage {
                     .h(px(44.))
                     .px(px(37.))
                     .gap(px(14.))
-                    .child(combo_box("process-preset", self.process.clone(), None).flex_1().h(px(26.)))
+                    .child(combo_box("process-preset", vm.process.clone(), None).flex_1().h(px(26.)))
                     .child(icon("save", 18.))
                     .child(icon("search", 18.)),
             )
@@ -237,18 +345,12 @@ impl PreparePage {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(self.render_option_page()),
+                    .child(self.render_option_page(vm)),
             )
     }
 
-    fn render_option_page(&self) -> impl IntoElement {
-        // Placeholder until bambu-slicer's generated Tab layout lands.
-        let groups: &[(&str, &str, &[(&str, &str, Option<&str>)])] = &[
-            ("Layer height", "param_layer_height", &[("Layer height", "0.2", Some("mm")), ("Initial layer height", "0.2", Some("mm")), ("Mixed color sublayer", "☐", None)]),
-            ("Seam", "param_seam", &[("Seam position", "Aligned", None)]),
-            ("Advanced", "param_advanced", &[("Only one wall on top surfaces", "Top surfaces", None), ("Only one wall on first layer", "☐", None)]),
-        ];
-        v_col().px(px(10.)).children(groups.iter().map(|(title, ic, rows)| {
+    fn render_option_page(&self, vm: &SidebarVm) -> impl IntoElement {
+        v_col().px(px(10.)).pb(px(20.)).children(vm.groups.iter().map(|(title, ic, rows)| {
             v_col()
                 .child(
                     h_row()
@@ -256,26 +358,32 @@ impl PreparePage {
                         .mt(px(8.))
                         .gap(px(6.))
                         .child(icon(ic, 16.))
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(TEXT).child(title.to_string()))
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(TEXT).child(title.clone()))
                         .child(div().flex_1().h(px(1.)).bg(LINE).ml(px(4.))),
                 )
-                .children(rows.iter().map(|(label, value, unit)| {
+                .children(rows.iter().map(|r| {
+                    let id = SharedString::from(format!("opt-{}", r.key));
                     h_row()
                         .h(px(28.))
                         .pl(px(21.))
-                        .child(div().w(px(220.)).text_size(px(14.)).text_color(TEXT_LABEL).child(label.to_string()))
-                        .child(if *value == "☐" {
-                            div().child(checkbox_box(false)).into_any_element()
-                        } else if unit.is_some() {
-                            field(SharedString::from(format!("opt-{label}")), value.to_string(), *unit).into_any_element()
-                        } else {
-                            combo_box(SharedString::from(format!("opt-{label}")), value.to_string(), Some(120.)).into_any_element()
+                        .child(
+                            div()
+                                .w(px(220.))
+                                .text_size(px(14.))
+                                .text_color(if r.modified { c(0xF5A623) } else { TEXT_LABEL })
+                                .truncate()
+                                .child(r.label.clone()),
+                        )
+                        .child(match r.kind {
+                            OptKind::Bool(b) => div().child(checkbox_box(b)).into_any_element(),
+                            OptKind::Enum => combo_box(id, r.value.clone(), Some(120.)).into_any_element(),
+                            OptKind::Text => field(id, r.value.clone(), r.unit.as_deref()).into_any_element(),
                         })
                 }))
         }))
     }
 
-    fn render_canvas(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_canvas(&self, _vm: &SidebarVm, _cx: &mut Context<Self>) -> impl IntoElement {
         let main_tools = ["toolbar_open", "toolbar_add_plate", "toolbar_orient", "toolbar_arrange", "toolbar_variable_layer_height"];
         let gizmos = [
             "toolbar_move",
@@ -341,8 +449,21 @@ pub fn v_col() -> Div {
     div().flex().flex_col()
 }
 
+pub fn run_op(ctx: &bambu_ops::Ctx, tool: &str, args: serde_json::Value) {
+    let ctx = ctx.clone();
+    let tool = tool.to_string();
+    std::thread::spawn(move || {
+        if let Some(op) = bambu_ops::registry::by_tool_name(&tool) {
+            if let Err(e) = bambu_ops::registry::run(&ctx, op, &args) {
+                ctx.session.notice("error", e.message.clone());
+            }
+        }
+    });
+}
+
 impl Render for PreparePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vm = self.vm();
         h_row()
             .size_full()
             .items_start()
@@ -352,11 +473,11 @@ impl Render for PreparePage {
                     .h_full()
                     .flex_none()
                     .bg(SIDEBAR_BG)
-                    .child(self.render_printer_section(cx))
-                    .child(self.render_filament_section(cx))
-                    .child(self.render_process_section(cx)),
+                    .child(self.render_printer_section(&vm, cx))
+                    .child(self.render_filament_section(&vm, cx))
+                    .child(self.render_process_section(&vm, cx)),
             )
             .child(div().w(px(6.)).h_full().bg(SPLITTER))
-            .child(self.render_canvas(cx))
+            .child(self.render_canvas(&vm, cx))
     }
 }

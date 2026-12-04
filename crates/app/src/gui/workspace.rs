@@ -29,7 +29,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(ctx: bambu_ops::Ctx, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let prepare = cx.new(|cx| PreparePage::new(window, cx));
+        let prepare = cx.new(|cx| PreparePage::new(ctx.clone(), window, cx));
         let device = cx.new(|_| DevicePage::new());
         // Re-render whenever the session changes (an op ran, here or over the live bridge).
         let mut rx = ctx.session.subscribe();
@@ -46,6 +46,8 @@ impl Workspace {
 
     fn sync_from_session(&mut self, cx: &mut Context<Self>) {
         self.tab = self.ctx.session.state.read().ui.tab;
+        self.prepare.update(cx, |_, cx| cx.notify());
+        self.device.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 

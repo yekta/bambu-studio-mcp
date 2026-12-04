@@ -51,6 +51,17 @@ pub fn ops() -> Vec<Op> {
         },
         Op {
             group: "ui",
+            verb: "advanced",
+            summary: "Show or hide advanced settings in the sidebar (the \"Advanced\" switch)",
+            description: "Also the default for settings_get's `advanced`.",
+            fields: vec![req("on", json!({"type": "boolean"}), "true shows advanced options.")],
+            mutates: true,
+            destructive: false,
+            headless: true,
+            run: ui_advanced,
+        },
+        Op {
+            group: "ui",
             verb: "screenshot",
             summary: "A screenshot of the app window, as the user sees it",
             description: "Needs the app to be running. Use it to check what the user sees; `view_render` renders the 3D scene without the window.",
@@ -132,4 +143,10 @@ fn ui_screenshot(ctx: &Ctx, _a: &Args) -> Result<OpOutput, OpError> {
     let ui = ctx.ui.as_ref().ok_or_else(|| OpError::new("app_not_running", "the app window is not open"))?;
     let png = ui.screenshot()?;
     Ok(OpOutput::from(json!({ "ok": true })).with_image(png, "image/png"))
+}
+
+fn ui_advanced(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
+    let on = a.bool_or("on", false)?;
+    ctx.session.state.write().ui.advanced_settings = on;
+    Ok(json!({ "advanced": on }).into())
 }

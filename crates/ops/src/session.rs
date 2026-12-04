@@ -54,6 +54,7 @@ pub struct Notice {
 #[derive(Default)]
 pub struct State {
     pub ui: UiState,
+    pub prep: crate::ops::prep::Prep,
     pub notices: VecDeque<Notice>,
     /// Extension slots for the domain modules (account, printers, project, slicing),
     /// keyed by module name. Each module keeps its typed state here.
