@@ -1,0 +1,5 @@
+/target*
+/reference/
+.DS_Store
+*.gcode
+/scratch/

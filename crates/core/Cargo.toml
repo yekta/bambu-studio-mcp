@@ -1,0 +1,13 @@
+[package]
+name = "bambu-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared types for Bambu Agent Studio: meshes, transforms, paths."
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+bytemuck.workspace = true
