@@ -1,7 +1,7 @@
 From 9494486a7cd2d153c08cd70ed8949fa99f034b78 Mon Sep 17 00:00:00 2001
 From: yekta <ngyekta@gmail.com>
 Date: Fri, 4 Dec 2026 13:44:07 +0300
-Subject: [PATCH 12/13] Agent tools: undo/redo from Preview, move {x,y,z},
+Subject: [PATCH 12/14] Agent tools: undo/redo from Preview, move {x,y,z},
  per-axis add_shape sizes, colour import wizard answered with Skip
 
 ---

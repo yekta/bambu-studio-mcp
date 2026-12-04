@@ -47,8 +47,8 @@ by `project_objects` (also return `name`); plates by `plate` = 0-based index; fi
 | object_settings_reset | id, keys? | overrides |
 | object_move_to_plate | id, plate | object |
 | object_lay_on_face | id (auto: largest flat face, like "Lay on face" Auto) | object |
-| plate_arrange | plate? (index; default all), spacing_mm?, allow_rotation? | positions |
-| plate_orient | ids? (default selection or all) | rotations |
+| arrange | plate? (index; default all), spacing_mm?, allow_rotation? | positions |
+| orient | ids? (default selection or all) | rotations |
 | plate_add / plate_delete {plate, confirm} / plate_select {plate} | | plates |
 | plate_settings | plate, name?, bed_type?, print_sequence? (by layer / by object), locked? | plate |
 | preset_list | kind printer/filament/process, compatible_only? | presets (selected marked) |
@@ -58,8 +58,8 @@ by `project_objects` (also return `name`); plates by `plate` = 0-based index; fi
 | settings_get | tab process/filament/printer, keys?, slot? | {key: value} incl. `modified` |
 | settings_set | values {key: value}, tab?, slot? | set values (validated with the app's ConfigDef) |
 | settings_reset | keys?, tab? | ok |
-| slice_plate | plate? (index or "all"; default current), wait? (default true, up to timeout_s 600) | per plate: print_time_s (model, total, prepare), filament [{slot, length_m, weight_g, cost}], layers, warnings, errors |
-| slice_result | plate? | as slice_plate, plus sliced: bool |
+| slice | plate? (index or "all"; default current), wait? (default true, up to timeout_s 600) | per plate: print_time_s (model, total, prepare), filament [{slot, length_m, weight_g, cost}], layers, warnings, errors |
+| slice_result | plate? | as slice, plus sliced: bool |
 | export_gcode | path, plate? | path |
 | export_sliced_3mf | path, plate? or all | path (what Print sends) |
 | view_camera | view: iso/top/bottom/front/rear/left/right, fit? | ok |
