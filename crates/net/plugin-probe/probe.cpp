@@ -66,6 +66,10 @@ typedef int (*func_get_user_tasks)(void* agent, TaskQueryParams params, std::str
 typedef int (*func_get_camera_url)(void* agent, std::string dev_id, std::function<void(std::string)> callback);
 typedef int (*func_check_cert)(void* agent);
 typedef std::string (*func_get_bambulab_host)(void* agent);
+typedef int (*func_start_print)(void* agent, PrintParams params, OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn,
+                                OnWaitFn wait_fn);
+typedef int (*func_start_send_gcode_to_sdcard)(void* agent, PrintParams params, OnUpdateStatusFn update_fn,
+                                               WasCancelledFn cancel_fn, OnWaitFn wait_fn);
 
 static void* g_lib = nullptr;
 static auto t0 = std::chrono::steady_clock::now();
@@ -110,6 +114,7 @@ static bool is_interesting_g(const std::string& m) {
 
 struct Args {
     std::string data_dir, resources, serial, ip, fake_broker, access_code;
+    std::string sd_test_file, cloud_test_file, fake_dev;
     int seconds = 25;
     bool lan = false;
 };
@@ -128,6 +133,9 @@ int main(int argc, char** argv) {
         else if (k == "--ip") next(a.ip);
         else if (k == "--lan") a.lan = true;
         else if (k == "--fake-broker") next(a.fake_broker);
+        else if (k == "--sd-test") next(a.sd_test_file);          // start_send_gcode_to_sdcard -> fake FTP on 127.0.0.1
+        else if (k == "--cloud-print-test") next(a.cloud_test_file); // start_print to an UNBOUND serial
+        else if (k == "--fake-dev") next(a.fake_dev);
         else if (k == "--seconds") { std::string s; next(s); a.seconds = atoi(s.c_str()); }
     }
     if (const char* c = getenv("PROBE_ACCESS_CODE")) a.access_code = c;
@@ -325,6 +333,52 @@ int main(int argc, char** argv) {
         sym<func_disconnect_printer>("bambu_network_disconnect_printer")(agent);
     }
 
+
+    auto base_params = [&](const std::string& file, const std::string& dev) {
+        PrintParams p{};
+        p.dev_id = dev; p.task_name = "plugin-probe-test"; p.project_name = "plugin-probe-test";
+        p.preset_name = ""; p.filename = file; p.config_filename = file; p.plate_index = 1;
+        p.ftp_folder = "sdcard/"; p.ams_mapping = "[]"; p.ams_mapping2 = "[]"; p.ams_mapping_info = "[]";
+        p.nozzle_mapping = ""; p.nozzles_info = "[]"; p.connection_type = "cloud"; p.comments = "";
+        p.print_type = "from_normal"; p.dev_ip = ""; p.use_ssl_for_ftp = true; p.use_ssl_for_mqtt = true;
+        p.username = "bblp"; p.password = "";
+        p.task_bed_leveling = false; p.task_flow_cali = false; p.task_vibration_cali = false;
+        p.task_layer_inspect = false; p.task_record_timelapse = false; p.task_timelapse_use_internal = false;
+        p.task_use_ams = false; p.task_bed_type = "textured_plate"; p.task_ext_change_assist = false;
+        p.try_emmc_print = false;
+        return p;
+    };
+    std::atomic<int> last_stage{-1};
+    auto update_fn = [&](int stage, int code, std::string info) {
+        last_stage = stage;
+        logf("  update stage=%d code=%d info=%s", stage, code, clip(redact(info), 500).c_str());
+    };
+
+    if (!a.sd_test_file.empty()) {
+        // LAN upload path against a FAKE FTP server on localhost (no printer involved).
+        PrintParams p = base_params(a.sd_test_file, a.fake_dev.empty() ? "030FAKE00000000" : a.fake_dev);
+        p.connection_type = "lan"; p.dev_ip = "127.0.0.1"; p.use_ssl_for_ftp = false; p.password = "00000000";
+        auto f = sym<func_start_send_gcode_to_sdcard>("bambu_network_start_send_gcode_to_sdcard");
+        logf("start_send_gcode_to_sdcard(dev_ip=127.0.0.1, plain ftp) ...");
+        r = f(agent, p, update_fn, [] { return false; }, nullptr);
+        logf("start_send_gcode_to_sdcard -> %d", r);
+    }
+
+    if (!a.cloud_test_file.empty()) {
+        // Cloud print path to a serial that is NOT bound to this account, so the cloud cannot
+        // dispatch a job to any real printer; cancel as soon as the dispatch stage is reached.
+        std::string dev = a.fake_dev.empty() ? "030FAKE00000000" : a.fake_dev;
+        if (body.find(dev) != std::string::npos) { logf("refusing: %s is a bound printer", dev.c_str()); return 5; }
+        PrintParams p = base_params(a.cloud_test_file, dev);
+        auto f = sym<func_start_print>("bambu_network_start_print");
+        logf("start_print(dev_id=%s, unbound) ...", dev.c_str());
+        r = f(agent, p, update_fn, [&] { return last_stage.load() >= PrintingStageWaitPrinter; },
+              [&](int status, std::string job_info) {
+                  logf("  wait_fn status=%d job_info=%s", status, clip(redact(job_info), 500).c_str());
+                  return false;
+              });
+        logf("start_print -> %d", r);
+    }
     logf("done");
     fflush(stdout);
     _exit(0);  // skip plugin teardown (its static destructors can hang)
