@@ -57,10 +57,12 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     } else {
         let verb = args.get(1).map(String::as_str).unwrap_or("");
-        match registry::by_group_verb(&args[0], verb).or_else(|| registry::by_tool_name(&args[0])) {
+        // `bambu <group> <verb>`, or a one-word tool (`bambu slice`, `bambu undo`).
+        let two_word = if verb.is_empty() || verb.starts_with('-') { None } else { registry::by_group_verb(&args[0], verb) };
+        match two_word.or_else(|| registry::by_tool_name(&args[0])) {
             Some(op) => {
-                let skip = if registry::by_group_verb(&args[0], verb).is_some() { 2 } else { 1 };
-                (op, args[skip..].to_vec())
+                let skip = if two_word.is_some() { 2 } else { 1 };
+                (op, args[skip.min(args.len())..].to_vec())
             }
             None => return fail(&OpError::new("unknown_command", registry::unknown_tool_message(&format!("{}_{}", args[0], verb)))),
         }
