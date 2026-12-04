@@ -320,8 +320,8 @@ fn vs_quad(@builtin(vertex_index) vi: u32) -> QuadOut {
 
 @fragment
 fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
-    let c = textureSample(tex, samp, in.uv);
-    return vec4<f32>(c.rgb, c.a * d.misc.y);
+    // Premultiplied texture, premultiplied blending.
+    return textureSample(tex, samp, in.uv) * d.misc.y;
 }
 
 @fragment
@@ -485,16 +485,18 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    // Selected (red channel): the official kernel, white wash inside, white edge.
-    var sel = acc.x;
+    // Selected (red channel), as silhouette_composite.fs: inside, the accumulator is
+    // (white * 0.4, 0.4) and blends as a faint wash; on the edge, opaque-ish white.
+    var out = vec4<f32>(vec3<f32>(acc.x), acc.x);
     if ((abs(acc.x) - alpha * center.x) * 1e6 > 1.0) {
-        sel = abs(acc.x);
+        out = vec4<f32>(1.0, 1.0, 1.0, abs(acc.x));
     }
     // Hovered (green channel): the edge only, at half strength.
-    var hov = 0.0;
     if ((abs(acc.y) - alpha * center.y) * 1e6 > 1.0) {
-        hov = 0.5 * abs(acc.y);
+        let h = 0.5 * abs(acc.y);
+        if (h > out.a) {
+            out = vec4<f32>(1.0, 1.0, 1.0, h);
+        }
     }
-    let a = clamp(max(sel, hov), 0.0, 1.0);
-    return vec4<f32>(1.0, 1.0, 1.0, a);
+    return clamp(out, vec4<f32>(0.0), vec4<f32>(1.0));
 }

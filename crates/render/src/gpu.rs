@@ -285,6 +285,7 @@ impl Pipelines {
         };
         let opaque = [Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })];
         let blend = [Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
+        let premul = [Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
         let mask = [Some(wgpu::ColorTargetState { format: MASK, blend: None, write_mask: wgpu::ColorWrites::ALL })];
         let pick = [
             Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Uint, blend: None, write_mask: wgpu::ColorWrites::ALL }),
@@ -299,7 +300,7 @@ impl Pipelines {
             flat: make(main("flat", "vs_flat", "fs_flat", &MESH_VB, &blend, Some((false, LessEqual)), false)),
             line: make(main("line", "vs_line", "fs_line", &LINE_VB, &blend, Some((false, LessEqual)), true)),
             dot: make(main("dot", "vs_dot", "fs_dot", &LINE_VB, &blend, Some((true, LessEqual)), true)),
-            quad: make(main("quad", "vs_quad", "fs_quad", &[], &blend, Some((false, LessEqual)), false)),
+            quad: make(main("quad", "vs_quad", "fs_quad", &[], &premul, Some((false, LessEqual)), false)),
             path: make(main("path", "vs_path", "fs_path", &PATH_VB, &opaque, Some((true, Less)), false)),
             mesh_mask: make(main("mask", "vs_mesh", "fs_mesh_mask", &MESH_VB, &mask, Some((true, Less)), false)),
             blur: make(P { label: "blur", vs: "vs_fullscreen", fs: "fs_blur", buffers: &[], targets: &mask, depth: None, samples: 1, bias: false }),
@@ -318,9 +319,17 @@ pub(crate) struct Tex {
     pub aspect: f32,
 }
 
-/// Upload an image with a CPU-built mip chain (box filter on premultiplied colour).
+/// Upload an image as a premultiplied-alpha texture with a CPU-built mip chain
+/// (premultiplied so that filtering never darkens edges; the quad pipeline blends premultiplied).
 pub(crate) fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, layouts: &Layouts, sampler: &wgpu::Sampler, img: &Image) -> Tex {
-    let mut levels = vec![(img.width, img.height, img.rgba.clone())];
+    let mut base = img.rgba.clone();
+    for p in base.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        for c in &mut p[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let mut levels = vec![(img.width, img.height, base)];
     while {
         let (w, h, _) = levels.last().unwrap();
         *w > 1 || *h > 1
@@ -335,19 +344,14 @@ pub(crate) fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, layouts
                     let sx = (2 * x + dx).min(w - 1);
                     let sy = (2 * y + dy).min(h - 1);
                     let i = ((sy * w + sx) * 4) as usize;
-                    let a = src[i + 3] as u32;
-                    for c in 0..3 {
-                        acc[c] += src[i + c] as u32 * a;
+                    for c in 0..4 {
+                        acc[c] += src[i + c] as u32;
                     }
-                    acc[3] += a;
                 }
                 let o = ((y * nw + x) * 4) as usize;
-                if acc[3] > 0 {
-                    for c in 0..3 {
-                        dst[o + c] = (acc[c] / acc[3]).min(255) as u8;
-                    }
+                for c in 0..4 {
+                    dst[o + c] = ((acc[c] + 2) / 4) as u8;
                 }
-                dst[o + 3] = ((acc[3] + 2) / 4) as u8;
             }
         }
         levels.push((nw, nh, dst));

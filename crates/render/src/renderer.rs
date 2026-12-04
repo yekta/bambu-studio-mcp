@@ -612,8 +612,7 @@ impl Renderer {
             .bed_type_parts()
             .into_iter()
             .filter_map(|p| {
-                let px = if p.rect[2] > p.rect[3] { 2048 } else { 2048 };
-                self.image(&p.file, px).map(|t| (t, [p.rect[0], p.rect[1], p.rect[0] + p.rect[2], p.rect[1] + p.rect[3]]))
+                self.image(&p.file, 2048).map(|t| (t, [p.rect[0], p.rect[1], p.rect[0] + p.rect[2], p.rect[1] + p.rect[3]]))
             })
             .collect();
         self.beds.push(BedGpu { key, model, plate_tris, exclude_tris, grid_thin, grid_bold, logo, parts });
@@ -787,15 +786,12 @@ impl Renderer {
                 let bed = scene.bed.as_ref().unwrap();
                 let pb = bed.printable_box();
                 let stem = 0.1 * pb.size().max_element();
-                let base = Mat4::from_translation(Vec3::new(o0, o1, GROUND_Z)) * Mat4::from_scale(Vec3::ONE);
-                let stretch = |r: Mat4| base * r * Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+                let base = Mat4::from_translation(Vec3::new(o0, o1, GROUND_Z));
                 for (rot, color) in [
                     (Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2), [1.0, 0.0, 0.0, 1.0]),
                     (Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2), [0.0, 1.0, 0.0, 1.0]),
                     (Mat4::IDENTITY, [0.0, 0.0, 1.0, 1.0]),
                 ] {
-                    // The arrow mesh has a 1 mm stem: stretch it to the official stem length (0.1 × bed size).
-                    let _ = stretch;
                     let m = base * rot;
                     objs.push(ObjU { model: mat(m), color, params: [1.0, 0.0, 0.0, 0.0], ..Default::default() });
                     let id = self.arrow_for(stem);
@@ -877,7 +873,7 @@ impl Renderer {
         let pal = palette(scene.theme);
         let dark = scene.theme == Theme::Dark;
         let bottom = !cam.is_looking_downward();
-        let mut slot = |d: DrawU, draws: &mut Vec<DrawU>| {
+        let slot = |d: DrawU, draws: &mut Vec<DrawU>| {
             draws.push(d);
             draws.len() as u32 - 1
         };
@@ -919,7 +915,7 @@ impl Renderer {
         for p in &order {
             let current = Some(p.index) == cur_idx;
             let off = [p.origin[0], p.origin[1], 0.0, 0.0];
-            let mut quad = |tex: &Tex, rect: [f32; 4], z: f32, id: u32, draws: &mut Vec<DrawU>, cmds: &mut Vec<Cmd>| {
+            let quad = |tex: &Tex, rect: [f32; 4], z: f32, id: u32, draws: &mut Vec<DrawU>, cmds: &mut Vec<Cmd>| {
                 let s = slot(DrawU { offset: off, rect, misc: [z, alpha, 1.0, 1.0], flags: [0, id, 0, 0], ..Default::default() }, draws);
                 cmds.push(Cmd::Quad { tex: tex.bind.clone(), slot: s });
             };
@@ -1136,7 +1132,7 @@ impl Renderer {
         let ts = self.timestamps.as_ref();
         let n_passes = 1 + if has_mask { 3 } else { 0 };
         let mut pass_i = 0;
-        let mut tsw = |i: &mut usize| {
+        let tsw = |i: &mut usize| {
             let first = *i == 0;
             let last = *i == n_passes - 1;
             *i += 1;
@@ -1568,8 +1564,12 @@ impl Renderer {
     }
 
     /// Render and encode as PNG (thumbnails, the MCP's render_image).
+    /// Picks keep referring to the last frame drawn with [`Self::render`].
     pub fn render_png(&mut self, scene: &Arc<Scene>, camera: &Camera, width: u32, height: u32) -> Result<Vec<u8>, RenderError> {
-        self.render(scene, camera, width, height, 1.0)?.to_png()
+        let last = self.last.take();
+        let frame = self.render(scene, camera, width, height, 1.0);
+        self.last = last;
+        frame?.to_png()
     }
 
     /// The world point under a logical pixel of the last frame (object or plate), if any.

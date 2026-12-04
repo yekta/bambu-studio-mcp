@@ -134,7 +134,9 @@ impl BedSpec {
         let model_json = read_json(&dir.join(format!("{model_name}.json")))?;
         let s = |k: &str| model_json.get(k).and_then(|v| v.as_str()).map(str::to_string);
         let model = s("bed_model").map(|f| resources.join("profiles/BBL").join(f)).filter(|p| p.exists());
-        let texture = s("bed_texture").map(|f| resources.join("profiles/BBL").join(f)).filter(|p| p.exists());
+        // The official app ignores a Bambu printer's `bed_texture` (Plater::set_bed_shape clears it
+        // for BBL vendor presets); only custom printers show their texture.
+        let texture = None;
         let default_bed = s("default_bed_type").and_then(|b| BedType::from_name(&b));
         let nozzle = resolve_inherited(&dir, &format!("{model_name} 0.4 nozzle"))?;
         let points = |k: &str| -> Vec<[f32; 2]> {
@@ -445,7 +447,7 @@ mod tests {
         }
         let b = BedSpec::bambu("Bambu Lab A1").unwrap();
         assert_eq!(b.printable_box().size().x, 256.0);
-        assert!(b.model.is_some() && b.texture.is_some());
+        assert!(b.model.is_some() && b.texture.is_none());
         assert_eq!(b.bed_type, BedType::TexturedPei);
         assert_eq!(b.bed_type_parts().len(), 2);
     }
