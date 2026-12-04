@@ -56,3 +56,11 @@ tab. The GUI renders from it and calls ops to change it. The CLI/MCP run the sam
 - with the app open, they go to the app over a localhost port (discovery file in
   `app_data()/live.json` with port + random token): the user sees every change happen;
 - without it, they run in-process on a headless `Session`.
+
+## Disk hygiene (the user asked for this explicitly)
+
+- Debug builds only, unless you're measuring performance; then `cargo clean --release` afterwards.
+- Keep your `target-<crate>` dir under ~5 GB; when you finish your task, run
+  `CARGO_TARGET_DIR=target-<crate> cargo clean`.
+- Scratch files (captures, sliced outputs, renders) go to `bambu_core::paths::work_dir()` or
+  `/tmp/bambu-*`, and you delete them when done. Never leave copies of large reference trees around.
