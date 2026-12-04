@@ -88,6 +88,7 @@ pub fn ops() -> Vec<Op> {
                 opt("vibration_calibration", json!({"type": "boolean"}), "Vibration compensation calibration."),
                 opt("timelapse", json!({"type": "boolean"}), "Record a timelapse."),
                 opt("layer_inspect", json!({"type": "boolean"}), "First layer inspection (printers with lidar)."),
+                opt("dry_run", json!({"type": "boolean"}), "Run every check and return what would be sent (printer, plate, options, AMS mapping) without printing. No confirm needed."),
                 confirm(),
             ],
             true,

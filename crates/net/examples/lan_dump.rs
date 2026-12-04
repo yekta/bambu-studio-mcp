@@ -29,8 +29,8 @@ async fn main() {
                     r#"{"info":{"sequence_id":"1","command":"get_version"}}"#).await.unwrap();
                 // Optional extra READ-ONLY query (allow-listed).
                 if let Some(extra) = args.get(5) {
-                    let ok = extra.contains("\"app_cert_list\"") || extra.contains("\"get_version\"") || extra.contains("\"pushall\"");
-                    assert!(ok && !extra.contains("\"print\""), "only read-only queries allowed");
+                    let ok = extra.contains("\"app_cert_list\"") || extra.contains("\"get_version\"") || extra.contains("\"pushall\"") || extra.contains("\"extrusion_cali_get\"");
+                    assert!(ok && (!extra.contains("\"print\"") || extra.contains("\"extrusion_cali_get\"")), "only read-only queries allowed");
                     c.publish(format!("device/{serial}/request"), QoS::AtMostOnce, false, extra.clone()).await.unwrap();
                 }
             }

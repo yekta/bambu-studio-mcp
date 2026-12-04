@@ -1,0 +1,1 @@
+Official A1 0.4 / 0.20mm Standard @BBL A1 / Bambu PLA Basic @BBL A1, 3DBenchy.stl (resources/model): 3.87 m, 11.74 g, cost 0.19, prepare+timelapse 6m15s+6m21s, model 36m27s, total 49m4s, 240 layers (48.00mm)
