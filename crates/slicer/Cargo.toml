@@ -1,8 +1,24 @@
 [package]
 name = "bambu-slicer"
+description = "Bambu Studio's Prepare/Preview engine: presets, option metadata, projects, 3MF/STL/OBJ I/O, slicing via the official CLI, G-code preview parsing."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 bambu-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+zip.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+async-channel.workspace = true
+quick-xml = "0.42"
+md-5 = "0.10"
+image.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+env_logger.workspace = true
