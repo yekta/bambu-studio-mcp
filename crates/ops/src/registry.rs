@@ -81,7 +81,11 @@ pub struct Op {
 
 impl Op {
     pub fn tool_name(&self) -> String {
-        format!("{}_{}", self.group, self.verb.replace('-', "_"))
+        if self.verb.is_empty() {
+            self.group.to_string()
+        } else {
+            format!("{}_{}", self.group, self.verb.replace('-', "_"))
+        }
     }
     pub fn full_description(&self) -> String {
         if self.description.is_empty() { self.summary.to_string() } else { format!("{}\n\n{}", self.summary, self.description) }

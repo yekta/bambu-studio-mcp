@@ -8,6 +8,7 @@
 //! - [`json`]: JSON helpers (nlohmann-compatible key order, Bambu's merge rules).
 
 pub mod cloud;
+pub mod cloud_print;
 pub mod error;
 pub mod json;
 pub mod local_config;

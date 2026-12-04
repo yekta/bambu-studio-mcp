@@ -40,8 +40,8 @@ pub fn ops() -> Vec<Op> {
             false,
             false,
         ),
-        app_op("project", "undo", "Undo the last change (Ctrl+Z)", "", vec![], true, false),
-        app_op("project", "redo", "Redo (Ctrl+Shift+Z)", "", vec![], true, false),
+        app_op("undo", "", "Undo the last change (Ctrl+Z)", "", vec![], true, false),
+        app_op("redo", "", "Redo (Ctrl+Shift+Z)", "", vec![], true, false),
         // ---------------------------------------------------------------- objects
         app_op("object", "select", "Select objects (what the canvas highlights)", "", vec![opt("ids", json!({"type": "array", "items": {"type": "integer"}}), "Object ids."), opt("all", json!({"type": "boolean"}), "Select everything."), opt("none", json!({"type": "boolean"}), "Clear the selection.")], true, false),
         app_op("object", "delete", "Delete objects", "Deleting all objects (all=true) needs confirm=true.", vec![opt("ids", json!({"type": "array", "items": {"type": "integer"}}), "Object ids."), opt("all", json!({"type": "boolean"}), "Delete every object."), opt("confirm", json!({"type": "boolean"}), "Required with all.")], true, true),
@@ -68,7 +68,7 @@ pub fn ops() -> Vec<Op> {
         app_op("object", "rename", "Rename an object", "", vec![id(), req("name", json!({"type": "string"}), "New name.")], true, false),
         app_op("object", "mirror", "Mirror an object along an axis", "", vec![id(), req("axis", json!({"type": "string", "enum": ["x", "y", "z"]}), "Axis.")], true, false),
         app_op("object", "split", "Split an object into separate objects or into parts", "Works on models whose shells don't touch.", vec![id(), req("to", json!({"type": "string", "enum": ["objects", "parts"]}), "Separate objects or parts of one object.")], true, false),
-        app_op("object", "add_shape", "Add a primitive shape (Add Primitive menu): cube, cylinder, sphere, cone, disc, torus…", "", vec![req("shape", json!({"type": "string"}), "cube, cylinder, sphere, cone, disc, torus, ..."), opt("size_mm", json!({"type": "number"}), "Size (default as the app's).")], true, false),
+        app_op("object", "add_shape", "Add a primitive shape (Add Primitive menu): cube, cylinder, sphere, cone, disc, torus…", "", vec![req("shape", json!({"type": "string", "enum": ["cube", "cylinder", "sphere", "cone", "disc", "torus", "hexagonal_prism", "rounded_rectangle", "teardrop", "bambu_cube", "3dbenchy"]}), "Primitive to add."), opt("size_mm", json!({"type": ["number", "object"]}), "Largest dimension (number) or {x,y,z}.")], true, false),
         app_op("object", "set_filament", "Print an object (or one of its parts) with a filament slot", "Slots come from filament_list (1-based); add slots with filament_add.", vec![id(), req("slot", json!({"type": "integer", "minimum": 1}), "Filament slot."), opt("part", json!({"type": "integer"}), "Part index within the object.")], true, false),
         app_op(
             "object",
@@ -83,8 +83,8 @@ pub fn ops() -> Vec<Op> {
         app_op("object", "move_to_plate", "Move an object to another plate", "", vec![id(), req("plate", json!({"type": "integer", "minimum": 0}), "Plate index (0-based).")], true, false),
         app_op("object", "lay_on_face", "Lay an object flat on its largest flat face (Lay on face, auto)", "", vec![id()], true, false),
         // ---------------------------------------------------------------- plates
-        app_op("plate", "arrange", "Arrange objects on the plates (A / Shift+A)", "Packs the objects without overlaps, like the toolbar's Arrange. Without `plate`, arranges all plates (objects that don't fit go to new plates).", vec![opt("plate", json!({"type": "integer"}), "Only this plate."), opt("spacing_mm", json!({"type": "number"}), "Gap between objects."), opt("allow_rotation", json!({"type": "boolean"}), "Rotate around Z to fit more.")], true, false),
-        app_op("plate", "orient", "Auto-orient objects for printing (fewest overhangs, best bed contact)", "", vec![opt("ids", json!({"type": "array", "items": {"type": "integer"}}), "Objects (default: selection, else all).")], true, false),
+        app_op("arrange", "", "Arrange objects on the plates (A / Shift+A)", "Packs the objects without overlaps, like the toolbar's Arrange. Without `plate`, arranges all plates (objects that don't fit go to new plates).", vec![opt("plate", json!({"type": "integer"}), "Only this plate."), opt("spacing_mm", json!({"type": "number"}), "Gap between objects."), opt("allow_rotation", json!({"type": "boolean"}), "Rotate around Z to fit more.")], true, false),
+        app_op("orient", "", "Auto-orient objects for printing (fewest overhangs, best bed contact)", "", vec![opt("ids", json!({"type": "array", "items": {"type": "integer"}}), "Objects (default: selection, else all).")], true, false),
         app_op("plate", "add", "Add an empty plate", "", vec![], true, false),
         app_op("plate", "delete", "Delete a plate and its objects", "", vec![req("plate", json!({"type": "integer"}), "Plate index."), opt("confirm", json!({"type": "boolean"}), "Required when it has objects.")], true, true),
         app_op("plate", "select", "Make a plate the current one (what slice and print use by default)", "", vec![req("plate", json!({"type": "integer"}), "Plate index.")], true, false),
@@ -93,7 +93,7 @@ pub fn ops() -> Vec<Op> {
             "settings",
             "A plate's name, plate type, print sequence and lock (the plate's settings icon)",
             "bed_type must match the physical plate on the printer: Textured PEI Plate, Cool Plate, Engineering Plate, High Temp Plate, Supertack Plate (as the printer supports). Without other args returns the current settings.",
-            vec![req("plate", json!({"type": "integer"}), "Plate index."), opt("name", json!({"type": "string"}), "Name."), opt("bed_type", json!({"type": "string"}), "Plate type."), opt("print_sequence", json!({"type": "string", "enum": ["by layer", "by object"]}), "Print sequence."), opt("locked", json!({"type": "boolean"}), "Lock (arrange skips it).")],
+            vec![req("plate", json!({"type": "integer"}), "Plate index."), opt("name", json!({"type": "string"}), "Name."), opt("bed_type", json!({"type": "string", "enum": ["cool_plate", "engineering_plate", "high_temp_plate", "textured_pei_plate", "supertack_plate"]}), "Plate type (must match the physical plate)."), opt("print_sequence", json!({"type": "string", "enum": ["by_layer", "by_object"]}), "Print sequence."), opt("locked", json!({"type": "boolean"}), "Lock (arrange skips it).")],
             true,
             false,
         ),
@@ -102,7 +102,7 @@ pub fn ops() -> Vec<Op> {
         // ---------------------------------------------------------------- slicing
         app_op(
             "slice",
-            "plate",
+            "",
             "Slice a plate (or all) and wait for the result: print time, filament use, warnings",
             "Like the Slice plate button. Returns per plate: print_time_s (with prepare time), filament per slot (length_m, weight_g, cost), layers, and the app's warnings/errors (e.g. objects off the plate, filament/temperature conflicts). Errors mean it can't be printed as is.",
             vec![opt("plate", json!({"type": ["integer", "string"]}), "Plate index (0-based) or \"all\"; default the current plate."), opt("wait", json!({"type": "boolean"}), "Wait for the result (default true)."), opt("timeout_s", json!({"type": "integer"}), "Max wait (default 600).")],
@@ -111,7 +111,7 @@ pub fn ops() -> Vec<Op> {
         ),
         app_op("slice", "result", "The last slicing result of a plate (or tell it isn't sliced)", "", vec![opt("plate", json!({"type": "integer"}), "Plate index.")], false, false),
         // ---------------------------------------------------------------- export
-        app_op("export", "gcode", "Export the sliced plate's G-code", "Slice first (slice_plate).", vec![req("path", json!({"type": "string"}), "Output .gcode path."), opt("plate", json!({"type": "integer"}), "Plate index.")], false, false),
+        app_op("export", "gcode", "Export the sliced plate's G-code", "Slice first (slice).", vec![req("path", json!({"type": "string"}), "Output .gcode path."), opt("plate", json!({"type": "integer"}), "Plate index.")], false, false),
         app_op("export", "sliced_3mf", "Export the sliced plate(s) as .gcode.3mf (what a printer receives)", "", vec![req("path", json!({"type": "string"}), "Output .gcode.3mf path."), opt("plate", json!({"type": ["integer", "string"]}), "Plate index or \"all\".")], false, false),
         // ---------------------------------------------------------------- view
         app_op("view", "camera", "Point the 3D view: iso, top, bottom, front, rear, left, right", "", vec![req("view", json!({"type": "string", "enum": ["iso", "top", "bottom", "front", "rear", "left", "right"]}), "View."), opt("fit", json!({"type": "boolean"}), "Zoom to fit the objects.")], true, false),
