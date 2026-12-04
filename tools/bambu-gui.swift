@@ -40,18 +40,34 @@ func click(_ x: Double, _ y: Double) {
 func ocr(_ path: String, _ rect: CGRect?) {
     guard let img = NSImage(contentsOfFile: path),
           let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { print(""); return }
-    var cgImg = cg
     if let r = rect {
-        if let crop = cg.cropping(to: r) { cgImg = crop }
+        for line in recognize(cg.cropping(to: r) ?? cg) { print(line) }
+        return
     }
+    // Vision skips small labels when it reads a whole window at once (a printer or job name in
+    // a big page), so read the whole image and then overlapping tiles, and print every line once.
+    var seen = Set<String>()
+    func emit(_ lines: [String]) {
+        for l in lines where !seen.contains(l) { seen.insert(l); print(l) }
+    }
+    emit(recognize(cg))
+    let w = Double(cg.width), h = Double(cg.height)
+    let n = 3.0, tw = w / n * 1.4, th = h / n * 1.4
+    for row in 0..<3 {
+        for col in 0..<3 {
+            let x = min(max(0, w / n * Double(col) - w / n * 0.2), w - tw)
+            let y = min(max(0, h / n * Double(row) - h / n * 0.2), h - th)
+            if let tile = cg.cropping(to: CGRect(x: x, y: y, width: tw, height: th)) { emit(recognize(tile)) }
+        }
+    }
+}
+
+func recognize(_ img: CGImage) -> [String] {
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .accurate
     req.usesLanguageCorrection = false
-    let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
-    try? handler.perform([req])
-    for obs in (req.results ?? []) {
-        if let top = obs.topCandidates(1).first { print(top.string) }
-    }
+    try? VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
+    return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
 }
 
 

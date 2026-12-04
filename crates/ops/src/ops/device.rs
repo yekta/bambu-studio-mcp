@@ -46,7 +46,7 @@ pub fn ops() -> Vec<Op> {
             mode: Mode::Local,
             run: printer_status,
         },
-        Op { group: "printer", verb: "control", summary: "Pause, resume or stop the current print", description: "stop cancels the print and can't be undone. Needs confirm=true; tell the user first. Bambu only accepts these from its signed app, so when our app is refused the command goes through the signed Bambu Studio (its Device page is checked to show exactly this printer and job before the button is pressed).", fields: vec![printer(), req("action", json!({"type": "string", "enum": ["pause", "resume", "stop"]}), "What to do."), confirm()], mutates: true, destructive: true, mode: Mode::Local, run: crate::ops::cloud::printer_control },
+        Op { group: "printer", verb: "control", summary: "Pause, resume or stop the current print", description: "stop cancels the print and can't be undone. Needs confirm=true; tell the user first. Bambu only accepts these from its signed app, so when our app is refused the command goes through the signed Bambu Studio (its Device page is checked to show exactly this printer and job before the button is pressed). That route takes about 15-20 s (more if the signed app has to open first), so for a deadline start the call that much early.", fields: vec![printer(), req("action", json!({"type": "string", "enum": ["pause", "resume", "stop"]}), "What to do."), confirm()], mutates: true, destructive: true, mode: Mode::Local, run: crate::ops::cloud::printer_control },
         op(
             "printer",
             "set",

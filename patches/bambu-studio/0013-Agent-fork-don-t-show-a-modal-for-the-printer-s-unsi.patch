@@ -1,0 +1,33 @@
+From 05b6bf69ddde66d3f4780be62f00a6142a41b428 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 14:12:24 +0300
+Subject: [PATCH 13/13] Agent fork: don't show a modal for the printer's
+ unsigned-app reply (it arrived after tool calls and blocked the window)
+
+---
+ src/slic3r/GUI/GUI_App.cpp | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/src/slic3r/GUI/GUI_App.cpp b/src/slic3r/GUI/GUI_App.cpp
+index bceea38..a04f807 100644
+--- a/src/slic3r/GUI/GUI_App.cpp
++++ b/src/slic3r/GUI/GUI_App.cpp
+@@ -6781,12 +6781,10 @@ bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
+             return true;
+         }
+         else if (msg == "unsigned_studio") {
++            // Agent fork: the printer refuses commands from this unsigned build and the agent tools
++            // relay them through the signed app instead. This reply arrives after the tool call has
++            // returned, so a modal here would just sit on screen and block the window: log it only.
+             BOOST_LOG_TRIVIAL(info) << "unsigned_studio";
+-            MessageDialog msg_dlg(nullptr, _L("Your software is not signed, and some printing functions have been restricted. Please use the officially signed software version."), "", wxAPPLY | wxOK);
+-            m_show_error_msgdlg = true;
+-            auto modal_result = msg_dlg.ShowModal();
+-            m_show_error_msgdlg = false;
+-
+             return true;
+         }
+     }
+-- 
+2.54.0 (Apple Git-157)
+

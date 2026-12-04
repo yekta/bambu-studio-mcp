@@ -441,7 +441,7 @@ fn relay_control(ctx: &Ctx, want: &str, action: &str) -> Result<OpOutput, OpErro
     let name_ok = text.lines().any(|l| norm(l.trim_start_matches(['›', '>', ' '])) == norm(&name));
     let task_ok = task.is_empty() || norm(&text).contains(&norm(&task));
     if !name_ok || !task_ok {
-        return finish(Ok(OpOutput::from(json!({ "status": "not_done", "reason": format!("the signed app's Device page doesn't show {name} with job {task}"), "page_text": text })).with_image(shot, "image/png")));
+        return finish(Ok(OpOutput::from(json!({ "status": "not_done", "reason": format!("the signed app's Device page doesn't show {name} with job {task}, so nothing was pressed"), "page_text": text })).with_image(shot, "image/png")));
     }
 
     // The pause/resume and stop buttons: the pair of small buttons in the Printing Progress row.
