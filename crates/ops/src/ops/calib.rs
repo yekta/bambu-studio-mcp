@@ -86,15 +86,17 @@ pub fn ops() -> Vec<Op> {
             true,
             false,
         ),
-        app(
-            "calib",
-            "start",
-            "Start a calibration on the printer (the Calibration tab's Start button)",
-            "Same code path as the wizard's start: builds the calibration exactly as the Calibration tab does (presets, tray, parameters), runs its pre-checks (printer idle, connected, storage, nozzle and filament match), then generates, slices and sends the calibration job (manual: a test print; auto: the printer's own measurement). Use dry_run first and show the user the plan; then confirm=true. Results: calib_results; save them with calib_apply. Note: Bambu's plugin refuses cloud print jobs from this (unsigned) app (error -26) and also refuses print-control commands (-2), so a calibration start from here is expected to be refused for cloud printers; dry_run still shows the full plan.",
-            start_fields,
-            true,
-            true,
-        ),
+        Op {
+            group: "calib",
+            verb: "start",
+            summary: "Start a calibration on the printer (the Calibration tab's Start button)",
+            description: "Builds the calibration exactly as the Calibration tab does (presets, tray, parameters) and runs its pre-checks (printer idle, connected, nozzle and filament match). Manual calibrations (flow_rate passes, pa_line / pa_pattern / pa_tower, temperature, retraction, vfa, max_volumetric_speed, manual flow_dynamics) are test prints: the plate is generated and sliced in this app and sent over the Bambu cloud like print_cloud (through the signed Bambu Studio, which comes to the front briefly). Auto calibrations (method auto: the printer measures itself) are sent by the app. Use dry_run first and show the user the plan; then confirm=true. Results: calib_results; save them with calib_apply.",
+            fields: start_fields,
+            mutates: true,
+            destructive: true,
+            mode: Mode::Local,
+            run: calib_start,
+        },
         app(
             "calib",
             "results",
@@ -413,4 +415,32 @@ mod tests {
         assert_eq!(chrono_parse("2026-12-04T10:00:00+01:00"), chrono_parse("2026-12-04T09:00:00Z"));
         assert_eq!(secs_between("2026-12-04T09:00:00Z", "2026-12-04T10:30:05.123Z"), Some(5405));
     }
+}
+
+/// calib_start: dry runs and auto calibrations in the app; manual ones are test prints, prepared
+/// here and sent through print_cloud (Bambu refuses print jobs from unsigned apps).
+fn calib_start(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
+    if a.bool_or("dry_run", false)? {
+        return ctx.app_call("calib_start", a.value);
+    }
+    a.require_confirm("This starts a calibration on the printer.")?;
+    let printer = a.str("id")?.to_string();
+    let kind = a.str("type")?.to_string();
+    let method = a.opt_str("method")?.unwrap_or("").to_string();
+    let auto = matches!(kind.as_str(), "flow_dynamics" | "flow_rate") && method != "manual";
+    if auto {
+        return ctx.app_call("calib_start", a.value);
+    }
+    let mut prep = a.value.clone();
+    if let Some(m) = prep.as_object_mut() {
+        m.remove("dry_run");
+        m.insert("slice".into(), json!(true));
+        m.insert("confirm".into(), json!(true));
+    }
+    let prepared = ctx.app_call("calib_prepare", &prep)?;
+    let send = crate::registry::by_tool_name("print_cloud").ok_or_else(|| OpError::new("failed", "print_cloud is missing"))?;
+    let sent = crate::registry::run(ctx, send, &json!({ "printer": printer, "confirm": true }))?;
+    let mut out = sent;
+    out.value["calibration"] = json!({ "type": kind, "prepared": prepared.value });
+    Ok(out)
 }

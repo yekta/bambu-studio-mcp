@@ -1,0 +1,116 @@
+From 9494486a7cd2d153c08cd70ed8949fa99f034b78 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 13:44:07 +0300
+Subject: [PATCH 12/12] Agent tools: undo/redo from Preview, move {x,y,z},
+ per-axis add_shape sizes, colour import wizard answered with Skip
+
+---
+ src/slic3r/GUI/AgentToolsPrepare.cpp   | 21 ++++++++++++++++++---
+ src/slic3r/GUI/AgentToolsProject.cpp   | 15 +++++++++++++++
+ src/slic3r/GUI/TextureImportDialog.hpp |  2 ++
+ 3 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/src/slic3r/GUI/AgentToolsPrepare.cpp b/src/slic3r/GUI/AgentToolsPrepare.cpp
+index cd2373d..7626575 100644
+--- a/src/slic3r/GUI/AgentToolsPrepare.cpp
++++ b/src/slic3r/GUI/AgentToolsPrepare.cpp
+@@ -443,10 +443,13 @@ static json do_object_transform(const AgentArgs &a)
+         }
+         if (a.has("move")) {
+             const json &j = a.get("move");
+-            if (!j.is_object()) throw AgentError("invalid_param", "`move` must be {dx, dy, dz}", "move");
+-            const char *names[3] = {"dx", "dy", "dz"};
+-            for (int i = 0; i < 3; ++i)
++            if (!j.is_object()) throw AgentError("invalid_param", "`move` must be {x, y, z} (mm offsets)", "move");
++            const char *names[3] = {"x", "y", "z"};
++            const char *dnames[3] = {"dx", "dy", "dz"};
++            for (int i = 0; i < 3; ++i) {
+                 if (j.contains(names[i]) && j[names[i]].is_number()) delta[i] += j[names[i]].get<double>();
++                else if (j.contains(dnames[i]) && j[dnames[i]].is_number()) delta[i] += j[dnames[i]].get<double>();
++            }
+         }
+         if (delta.norm() > 1e-9) {
+             selection.setup_cache();
+@@ -789,7 +792,9 @@ void register_agent_tools_prepare(AgentServer &s)
+                 args["size_mm"] = json::object({{std::string(1, "xyz"[axis]), sz.get<double>()}});
+             } else
+                 args["size_mm"] = sz;
++            // Per-axis sizes mean per-axis scaling unless the caller asks for uniform.
+             if (a.has("uniform")) args["uniform"] = a.get("uniform");
++            else if (sz.is_object() && sz.size() > 1) args["uniform"] = false;
+             do_object_transform(AgentArgs(args));
+         }
+         return json{{"id", id}, {"object", agent_object_json(id)}};
+@@ -1159,6 +1164,11 @@ void register_agent_tools_prepare(AgentServer &s)
+ 
+     agent_add_tool(s, "undo", [](const AgentArgs &) -> AgentReply {
+         Plater &p = agent_plater();
++        // Undo/redo act on the Prepare view (as Edit > Undo does); Preview has none. Switch synchronously.
++        if (!p.is_view3D_shown()) {
++            wxGetApp().mainframe->select_tab(size_t(MainFrame::tp3DEditor));
++            p.select_view_3D("3D");
++        }
+         if (!p.can_undo()) throw AgentError("invalid_state", "there is nothing to undo");
+         std::string what;
+         p.undo_redo_topmost_string_getter(true, what);
+@@ -1168,6 +1178,11 @@ void register_agent_tools_prepare(AgentServer &s)
+ 
+     agent_add_tool(s, "redo", [](const AgentArgs &) -> AgentReply {
+         Plater &p = agent_plater();
++        // Undo/redo act on the Prepare view (as Edit > Undo does); Preview has none. Switch synchronously.
++        if (!p.is_view3D_shown()) {
++            wxGetApp().mainframe->select_tab(size_t(MainFrame::tp3DEditor));
++            p.select_view_3D("3D");
++        }
+         if (!p.can_redo()) throw AgentError("invalid_state", "there is nothing to redo");
+         std::string what;
+         p.undo_redo_topmost_string_getter(false, what);
+diff --git a/src/slic3r/GUI/AgentToolsProject.cpp b/src/slic3r/GUI/AgentToolsProject.cpp
+index 09d2cb3..d61b4f7 100644
+--- a/src/slic3r/GUI/AgentToolsProject.cpp
++++ b/src/slic3r/GUI/AgentToolsProject.cpp
+@@ -22,6 +22,8 @@
+ 
+ #include <boost/log/trivial.hpp>
+ 
++#include "TextureImportDialog.hpp"
++
+ namespace Slic3r { namespace GUI {
+ 
+ namespace {
+@@ -87,6 +89,19 @@ bool agent_intercept_modal(wxWindow *dialog, int &result)
+         if (!g_modal_preferred.empty()) preferred = g_modal_preferred.back();
+     }
+     int answer = 0;
++    // The colour import wizard: its right answer is Skip (geometry only), not a plain Cancel.
++    if (auto *wizard = dynamic_cast<TextureImportDialog *>(dialog)) {
++        wizard->agent_skip();
++        AgentDialogRecord rec;
++        rec.title  = into_u8(wizard->GetTitle());
++        rec.answer = "skip (geometry only)";
++        {
++            std::lock_guard<std::mutex> lk(g_modal_mutex);
++            g_modal_records.push_back(rec);
++        }
++        result = wxID_CANCEL;
++        return true;
++    }
+     if (preferred != 0 && has_id(dialog, preferred))
+         answer = preferred;
+     else if (has_id(dialog, wxID_NO))
+diff --git a/src/slic3r/GUI/TextureImportDialog.hpp b/src/slic3r/GUI/TextureImportDialog.hpp
+index 6bcae0c..0b89948 100644
+--- a/src/slic3r/GUI/TextureImportDialog.hpp
++++ b/src/slic3r/GUI/TextureImportDialog.hpp
+@@ -247,6 +247,8 @@ public:
+     Slic3r::PaintedMesh               get_painted_mesh() const;
+     std::vector<Slic3r::FilamentMatch> get_matches() const;
+     bool                               was_skipped() const { return m_skipped; }
++    // Agent calls answer this wizard with Skip (load the geometry only), as its Skip button does.
++    void                               agent_skip() { m_skipped = true; }
+     bool                               fallback_to_geometry_only() const { return m_fallback_to_geometry_only; }
+     // Colors of virtual filaments that need to be created after dialog confirmation.
+     // Index i corresponds to filament index (m_existing_filament_count + i).
+-- 
+2.54.0 (Apple Git-157)
+

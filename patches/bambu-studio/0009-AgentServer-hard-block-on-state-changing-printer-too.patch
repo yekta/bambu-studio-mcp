@@ -1,7 +1,7 @@
 From 96d33eac02782eebdfdfdbe6ae22799ead846075 Mon Sep 17 00:00:00 2001
 From: yekta <ngyekta@gmail.com>
 Date: Fri, 4 Dec 2026 13:00:39 +0300
-Subject: [PATCH 09/11] AgentServer: hard block on state-changing printer tools
+Subject: [PATCH 09/12] AgentServer: hard block on state-changing printer tools
  for protected printers (and require an explicit printer)
 
 ---
