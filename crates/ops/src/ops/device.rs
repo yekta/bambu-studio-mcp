@@ -1,6 +1,9 @@
 //! Account, printers and printing: in the app (official network plugin); the
 //! printer tools fall back to direct LAN/cloud access (bambu-net) when it's closed.
-use crate::registry::{Field, Mode, Op, in_app, opt, req};
+use crate::registry::{Args, Field, Mode, Op, OpOutput, in_app, opt, req};
+use crate::{Ctx, OpError};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use serde_json::json;
 
 fn op(group: &'static str, verb: &'static str, summary: &'static str, description: &'static str, fields: Vec<Field>, mutates: bool, destructive: bool) -> Op {
@@ -20,25 +23,29 @@ pub fn ops() -> Vec<Op> {
         op("account", "status", "The signed-in Bambu account (cloud features need it)", "", vec![], false, false),
         op("account", "login", "Ask the user to sign in to their Bambu account", "Opens the official sign-in window in the app; the user types their own password there (agents can't). Poll account_status until logged_in.", vec![], true, false),
         op("account", "logout", "Sign out of the Bambu account", "", vec![opt("confirm", json!({"type": "boolean"}), "Required.")], true, true),
-        op(
-            "printer",
-            "list",
-            "The user's printers with their live state",
-            "Each: id (serial), name, model, online, connection (cloud / lan), state (IDLE, RUNNING, PAUSE, FINISH, FAILED...), progress %, remaining minutes, current task, and whether it is the one selected in the Device tab.",
-            vec![],
-            false,
-            false,
-        ),
+        Op {
+            group: "printer",
+            verb: "list",
+            summary: "The user's printers with their live state",
+            description: "Each: id (serial; what every bambu printer tool takes), dashboard_id (the id the bambu-dashboard MCP uses for the same printer: its dedicated camera and fan), name, model, online, connection (cloud / lan), state (idle, running, pause, finish, failed...), progress %, remaining minutes, current task, and whether it is the one selected in the Device tab. Always identify printers from this list; never assume which is which.",
+            fields: vec![],
+            mutates: false,
+            destructive: false,
+            mode: Mode::Local,
+            run: printer_list,
+        },
         op("printer", "select", "Show a printer in the Device tab (and make it the default target)", "", vec![printer()], true, false),
-        op(
-            "printer",
-            "status",
-            "Everything about one printer right now",
-            "Print stage and progress, layer, remaining time, task name; temperatures (nozzle, bed, chamber) with targets; fans; speed level; lights; AMS units and trays (filament type, colour, remaining %, humidity) and the external spool, which tray is loaded; HMS errors and print errors with their text; SD card; Wi-Fi; nozzle; firmware.",
-            vec![printer(), opt("select", json!({"type": "boolean"}), "Select the printer first for its full state (the app keeps full state only for the selected printer; default false returns key fields for others)."), opt("timeout_s", json!({"type": "integer"}), "Max wait in seconds.")],
-            false,
-            false,
-        ),
+        Op {
+            group: "printer",
+            verb: "status",
+            summary: "Everything about one printer right now",
+            description: "Print stage and progress, layer, remaining time, task name; temperatures (nozzle, bed, chamber) with targets; fans; speed level; lights; AMS units and trays (filament type, colour, remaining %, humidity) and the external spool, which tray is loaded; HMS errors and print errors with their text; SD card; Wi-Fi; nozzle; firmware.",
+            fields: vec![printer(), opt("select", json!({"type": "boolean"}), "Select the printer first for its full state (the app keeps full state only for the selected printer; default false returns key fields for others)."), opt("timeout_s", json!({"type": "integer"}), "Max wait in seconds.")],
+            mutates: false,
+            destructive: false,
+            mode: Mode::Local,
+            run: printer_status,
+        },
         Op { group: "printer", verb: "control", summary: "Pause, resume or stop the current print", description: "stop cancels the print and can't be undone. Needs confirm=true; tell the user first. Bambu only accepts these from its signed app, so when our app is refused the command goes through the signed Bambu Studio (its Device page is checked to show exactly this printer and job before the button is pressed).", fields: vec![printer(), req("action", json!({"type": "string", "enum": ["pause", "resume", "stop"]}), "What to do."), confirm()], mutates: true, destructive: true, mode: Mode::Local, run: crate::ops::cloud::printer_control },
         op(
             "printer",
@@ -86,4 +93,39 @@ pub fn ops() -> Vec<Op> {
         ),
         op("print", "job_status", "Progress of the last print_send (uploading, starting, failed)", "", vec![], false, false),
     ]
+}
+
+/// The id the bambu-dashboard uses for a printer: the first 16 hex characters of sha256(serial).
+pub fn dashboard_id(serial: &str) -> String {
+    let digest = Sha256::digest(serial.as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn add_dashboard_id(printer: &mut Value) {
+    if let Some(serial) = printer.get("id").and_then(Value::as_str).map(str::to_string) {
+        printer["dashboard_id"] = Value::String(dashboard_id(&serial));
+    }
+}
+
+fn printer_list(ctx: &Ctx, _a: &Args) -> Result<OpOutput, OpError> {
+    let mut out = ctx.app_call("printer_list", &json!({}))?;
+    if let Some(printers) = out.value.get_mut("printers").and_then(Value::as_array_mut) {
+        printers.iter_mut().for_each(add_dashboard_id);
+    }
+    Ok(out)
+}
+
+fn printer_status(ctx: &Ctx, a: &Args) -> Result<OpOutput, OpError> {
+    let mut out = ctx.app_call("printer_status", a.value)?;
+    add_dashboard_id(&mut out.value);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dashboard_id_is_sha256_prefix() {
+        // sha256("abc") = ba7816bf8f01cfea...
+        assert_eq!(super::dashboard_id("abc"), "ba7816bf8f01cfea");
+    }
 }
