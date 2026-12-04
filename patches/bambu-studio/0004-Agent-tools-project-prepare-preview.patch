@@ -1,0 +1,2523 @@
+From e7c3d90547ea55283e2dbd0098a285d7d0b75f3c Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 04:23:21 +0300
+Subject: [PATCH 04/11] Agent tools: project / prepare / preview
+
+Project files, import/export, objects (transform, clone, rename, mirror, split,
+primitives, filament, lay on face, move to plate), arrange/orient (waited jobs),
+plates, presets, filament slots, settings and per-object settings, slicing with
+results, G-code and sliced 3MF export, plate renders, camera views, undo/redo.
+
+UI hooks: modal dialogs opened while an agent tool runs are answered without
+showing (and reported); export actions take their path from the agent instead
+of a file dialog; NotificationManager lists active notifications.
+---
+ src/slic3r/CMakeLists.txt              |    4 +
+ src/slic3r/GUI/AgentToolsCommon.hpp    |   88 ++
+ src/slic3r/GUI/AgentToolsPrepare.cpp   | 1076 ++++++++++++++++++++++++
+ src/slic3r/GUI/AgentToolsPresets.cpp   |  631 ++++++++++++++
+ src/slic3r/GUI/AgentToolsProject.cpp   |  192 ++++-
+ src/slic3r/GUI/AgentToolsSlice.cpp     |  315 +++++++
+ src/slic3r/GUI/GUI_Utils.hpp           |   10 +
+ src/slic3r/GUI/MsgDialog.cpp           |    3 +
+ src/slic3r/GUI/NotificationManager.cpp |   14 +
+ src/slic3r/GUI/NotificationManager.hpp |    3 +
+ src/slic3r/GUI/Plater.cpp              |   16 +-
+ 11 files changed, 2347 insertions(+), 5 deletions(-)
+ create mode 100644 src/slic3r/GUI/AgentToolsCommon.hpp
+ create mode 100644 src/slic3r/GUI/AgentToolsPrepare.cpp
+ create mode 100644 src/slic3r/GUI/AgentToolsPresets.cpp
+ create mode 100644 src/slic3r/GUI/AgentToolsSlice.cpp
+
+diff --git a/src/slic3r/CMakeLists.txt b/src/slic3r/CMakeLists.txt
+index 1fda673..cf3bf5a 100644
+--- a/src/slic3r/CMakeLists.txt
++++ b/src/slic3r/CMakeLists.txt
+@@ -482,6 +482,10 @@ set(SLIC3R_GUI_SOURCES
+     GUI/AgentServer.cpp
+     GUI/AgentToolsApp.cpp
+     GUI/AgentToolsProject.cpp
++    GUI/AgentToolsCommon.hpp
++    GUI/AgentToolsPrepare.cpp
++    GUI/AgentToolsPresets.cpp
++    GUI/AgentToolsSlice.cpp
+     GUI/AgentToolsDevice.cpp
+     GUI/AgentToolsDevice.hpp
+     GUI/AgentToolsPrint.cpp
+diff --git a/src/slic3r/GUI/AgentToolsCommon.hpp b/src/slic3r/GUI/AgentToolsCommon.hpp
+new file mode 100644
+index 0000000..39594ae
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsCommon.hpp
+@@ -0,0 +1,88 @@
++// Shared helpers of the project / prepare / preview agent tools (AgentToolsProject*.cpp).
++#ifndef slic3r_GUI_AgentToolsCommon_hpp_
++#define slic3r_GUI_AgentToolsCommon_hpp_
++
++#include "AgentServer.hpp"
++
++#include <string>
++#include <vector>
++
++#include <wx/string.h>
++
++namespace Slic3r {
++class ModelObject;
++namespace GUI {
++class Plater;
++
++// A modal dialog the UI wanted to show while an agent tool ran; it was answered without showing.
++struct AgentDialogRecord
++{
++    std::string title;
++    std::string text;
++    std::string answer; // "yes" / "no" / "ok" / "cancel" / id
++};
++
++// While at least one scope is alive (on any thread), every modal dialog the GUI thread opens through
++// DPIDialog::ShowModal / MsgDialog is answered without being shown, and recorded. The default answer is
++// the cautious one: "No" if the dialog has it, else "Cancel", else "OK". `preferred` (a wxID_*) wins when
++// the dialog offers it.
++class AgentModalScope
++{
++public:
++    explicit AgentModalScope(int preferred = 0);
++    ~AgentModalScope();
++    AgentModalScope(const AgentModalScope &) = delete;
++    AgentModalScope &operator=(const AgentModalScope &) = delete;
++    // Dialogs answered since this scope started.
++    std::vector<AgentDialogRecord> dialogs() const;
++
++private:
++    size_t m_first;
++    int    m_preferred;
++};
++
++// The next file dialog of a UI action uses this path instead of asking (see agent_take_file_path).
++void agent_set_file_path(const wxString &path);
++void agent_clear_file_path();
++
++json agent_dialogs_json(const std::vector<AgentDialogRecord> &records);
++
++// Register a tool wrapped in an AgentModalScope; answered dialogs are added to the reply as "dialogs".
++void agent_add_tool(AgentServer &s, const std::string &name, AgentHandler handler, AgentThread thread = AgentThread::Gui);
++
++// ---- common lookups (GUI thread)
++Plater      &agent_plater();
++// Object `id` (index in Model::objects) from args[key]; throws not_found with a hint.
++size_t       agent_object_index(const AgentArgs &a, const char *key = "id");
++// Plate index from args[key] (0-based) or the current plate when absent.
++int          agent_plate_index(const AgentArgs &a, const char *key = "plate");
++std::vector<size_t> agent_object_ids(const AgentArgs &a, const char *key = "ids");
++
++// Make the given objects the selection of the 3D view and the object list, as clicking them does.
++void agent_select_objects(const std::vector<size_t> &ids);
++void agent_select_none();
++
++// Description of one object / the whole project (shapes of project_objects).
++json agent_object_json(size_t idx);
++json agent_plates_json();
++json agent_selection_json();
++json agent_filaments_json();
++json agent_project_json();
++
++// Notifications currently shown in the 3D view / preview: [{type, level, text}].
++json agent_notifications_json(bool errors_and_warnings_only = true);
++
++// Run on the GUI thread and wait (alias for AgentServer::run_on_gui).
++void agent_gui(const std::function<void()> &f);
++// Wait from a worker thread until pred() (evaluated on the GUI thread) is true. Returns false on timeout.
++bool agent_wait_until(const std::function<bool()> &pred, double timeout_s, int poll_ms = 200);
++
++std::string agent_lower(std::string s);
++
++void register_agent_tools_prepare(AgentServer &s);
++void register_agent_tools_presets(AgentServer &s);
++void register_agent_tools_slice(AgentServer &s);
++
++}} // namespace Slic3r::GUI
++
++#endif
+diff --git a/src/slic3r/GUI/AgentToolsPrepare.cpp b/src/slic3r/GUI/AgentToolsPrepare.cpp
+new file mode 100644
+index 0000000..f351f26
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsPrepare.cpp
+@@ -0,0 +1,1076 @@
++// Agent tools: project files, objects, plates, arrange / orient, camera, undo (Prepare tab).
++// Each tool calls the code path of the matching UI action (see docs/AGENT_TOOLS.md).
++#include "AgentToolsCommon.hpp"
++
++#include <chrono>
++#include <thread>
++#include <cmath>
++
++#include <boost/algorithm/string.hpp>
++#include <boost/filesystem.hpp>
++
++#include "GUI.hpp"
++#include "GUI_App.hpp"
++#include "GUI_ObjectList.hpp"
++#include "ObjectDataViewModel.hpp"
++#include "GLCanvas3D.hpp"
++#include "Selection.hpp"
++#include "MainFrame.hpp"
++#include "Plater.hpp"
++#include "PartPlate.hpp"
++#include "Camera.hpp"
++#include "NotificationManager.hpp"
++#include "Jobs/Job.hpp"
++#include "GLToolbar.hpp"
++#include "Tab.hpp"
++#include "slic3r/Utils/UndoRedo.hpp"
++#include <wx/glcanvas.h>
++#include "libslic3r/Model.hpp"
++#include "libslic3r/PresetBundle.hpp"
++#include "libslic3r/TriangleMesh.hpp"
++#include "libslic3r/Geometry.hpp"
++
++namespace Slic3r { namespace GUI {
++
++namespace fs = boost::filesystem;
++
++// ---------------------------------------------------------------- common helpers
++
++std::string agent_lower(std::string s)
++{
++    boost::algorithm::to_lower(s);
++    return s;
++}
++
++void agent_gui(const std::function<void()> &f) { AgentServer::run_on_gui(f); }
++
++bool agent_wait_until(const std::function<bool()> &pred, double timeout_s, int poll_ms)
++{
++    auto start = std::chrono::steady_clock::now();
++    for (;;) {
++        bool done = false;
++        agent_gui([&]() { done = pred(); });
++        if (done) return true;
++        double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++        if (el > timeout_s) return false;
++        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
++    }
++}
++
++Plater &agent_plater()
++{
++    Plater *p = wxGetApp().plater();
++    if (!p || !wxGetApp().mainframe)
++        throw AgentError("not_ready", "the app window is not ready yet", "", "Wait a moment and try again.");
++    return *p;
++}
++
++size_t agent_object_index(const AgentArgs &a, const char *key)
++{
++    Model &model = agent_plater().model();
++    if (!a.has(key)) throw AgentError("invalid_param", std::string("`") + key + "` (object id) is required", key, "List objects with project_objects.");
++    double v = a.num(key);
++    if (v < 0 || v != std::floor(v) || v >= double(model.objects.size()))
++        throw AgentError("not_found", "there is no object " + a.str(key) + " (the project has " + std::to_string(model.objects.size()) + " objects)", key,
++                         "Object ids are 0-based indexes from project_objects; they shift when objects are deleted.");
++    return size_t(v);
++}
++
++std::vector<size_t> agent_object_ids(const AgentArgs &a, const char *key)
++{
++    std::vector<size_t> ids;
++    const json &j = a.get(key);
++    if (j.is_null()) return ids;
++    if (!j.is_array()) throw AgentError("invalid_param", std::string("`") + key + "` must be an array of object ids", key);
++    Model &model = agent_plater().model();
++    for (const json &v : j) {
++        if (!v.is_number_integer() || v.get<long long>() < 0 || v.get<long long>() >= (long long) model.objects.size())
++            throw AgentError("not_found", "there is no object " + v.dump(), key, "List objects with project_objects.");
++        ids.push_back(size_t(v.get<long long>()));
++    }
++    return ids;
++}
++
++int agent_plate_index(const AgentArgs &a, const char *key)
++{
++    PartPlateList &pl = agent_plater().get_partplate_list();
++    if (!a.has(key)) return pl.get_curr_plate_index();
++    double v = a.num(key);
++    if (v < 0 || v != std::floor(v) || v >= pl.get_plate_count())
++        throw AgentError("not_found", "there is no plate " + a.str(key) + " (the project has " + std::to_string(pl.get_plate_count()) + " plates)", key,
++                         "Plates are 0-based; list them with project_objects.");
++    return int(v);
++}
++
++void agent_select_none()
++{
++    Plater &p = agent_plater();
++    p.deselect_all();
++    if (auto *ol = wxGetApp().obj_list()) ol->update_selections();
++}
++
++void agent_select_objects(const std::vector<size_t> &ids)
++{
++    Plater &p = agent_plater();
++    // Selections act on the Prepare view.
++    if (!p.is_view3D_shown()) p.select_view_3D("3D");
++    Selection &sel = p.canvas3D()->get_selection();
++    sel.clear();
++    for (size_t i = 0; i < ids.size(); ++i) sel.add_object((unsigned int) ids[i], false);
++    if (auto *ol = wxGetApp().obj_list()) ol->update_selections();
++    p.canvas3D()->set_as_dirty();
++}
++
++static json vec3(const Vec3d &v, int digits = 3)
++{
++    auto r = [digits](double x) { double m = std::pow(10.0, digits); double y = std::round(x * m) / m; return y == 0 ? 0.0 : y; };
++    return json::array({r(v.x()), r(v.y()), r(v.z())});
++}
++
++static const char *volume_type_name(ModelVolumeType t)
++{
++    switch (t) {
++    case ModelVolumeType::MODEL_PART: return "part";
++    case ModelVolumeType::NEGATIVE_VOLUME: return "negative_part";
++    case ModelVolumeType::PARAMETER_MODIFIER: return "modifier";
++    case ModelVolumeType::SUPPORT_BLOCKER: return "support_blocker";
++    case ModelVolumeType::SUPPORT_ENFORCER: return "support_enforcer";
++    default: return "other";
++    }
++}
++
++static int object_filament(const ModelObject *mo)
++{
++    if (mo->config.has("extruder")) {
++        int e = mo->config.opt_int("extruder");
++        return e <= 0 ? 1 : e;
++    }
++    return 1;
++}
++
++json agent_object_json(size_t idx)
++{
++    Plater        &p     = agent_plater();
++    Model         &model = p.model();
++    ModelObject   *mo    = model.objects.at(idx);
++    PartPlateList &pl    = p.get_partplate_list();
++    json           j;
++    j["id"]   = idx;
++    j["name"] = mo->name;
++    int plate = mo->instances.empty() ? -1 : pl.find_instance((int) idx, 0);
++    j["plate"] = plate;
++    if (!mo->instances.empty()) {
++        const ModelInstance *mi     = mo->instances.front();
++        Vec3d                origin = Vec3d::Zero();
++        if (plate >= 0) origin = pl.get_plate(plate)->get_origin();
++        j["position"]       = vec3(mi->get_offset() - Vec3d(origin.x(), origin.y(), 0));
++        j["world_position"] = vec3(mi->get_offset());
++        Vec3d rot           = mi->get_transformation().get_rotation_by_quaternion() * (180. / M_PI);
++        j["rotation_deg"]   = vec3(rot, 2);
++        j["scale"]          = vec3(mi->get_scaling_factor() * 100.0, 3); // percent
++        j["mirror"]         = vec3(mi->get_mirror(), 0);
++        BoundingBoxf3 bb    = mo->instance_bounding_box(0);
++        j["size_mm"]        = vec3(bb.size());
++        j["bbox_min"]       = vec3(bb.min - Vec3d(origin.x(), origin.y(), 0));
++        j["bbox_max"]       = vec3(bb.max - Vec3d(origin.x(), origin.y(), 0));
++        j["printable"]      = mi->printable && mo->printable;
++        j["outside_plate"]  = mi->print_volume_state != ModelInstancePVS_Inside;
++        j["instances"]      = mo->instances.size();
++    }
++    j["filament"] = object_filament(mo);
++    json parts    = json::array();
++    for (size_t v = 0; v < mo->volumes.size(); ++v) {
++        const ModelVolume *mv = mo->volumes[v];
++        json               pj = {{"index", v}, {"name", mv->name}, {"type", volume_type_name(mv->type())}};
++        if (mv->config.has("extruder") && mv->config.opt_int("extruder") > 0) pj["filament"] = mv->config.opt_int("extruder");
++        else pj["filament"] = object_filament(mo);
++        parts.push_back(pj);
++    }
++    j["parts"]     = parts;
++    j["triangles"] = mo->facets_count();
++    json overrides = json::object();
++    for (const std::string &k : mo->config.keys()) {
++        if (k == "extruder") continue;
++        overrides[k] = mo->config.opt_serialize(k);
++    }
++    j["settings"] = overrides;
++    return j;
++}
++
++static std::string bed_type_slug(BedType t)
++{
++    for (auto &kv : ConfigOptionEnum<BedType>::get_enum_values())
++        if (kv.second == int(t)) {
++            std::string s = agent_lower(kv.first);
++            std::replace(s.begin(), s.end(), ' ', '_');
++            return s;
++        }
++    return "default_plate";
++}
++
++json agent_plates_json()
++{
++    Plater        &p  = agent_plater();
++    PartPlateList &pl = p.get_partplate_list();
++    json           arr = json::array();
++    for (int i = 0; i < pl.get_plate_count(); ++i) {
++        PartPlate *plate = pl.get_plate(i);
++        json       j;
++        j["index"]    = i;
++        j["name"]     = plate->get_plate_name();
++        BedType bt    = plate->get_bed_type(false);
++        j["bed_type"] = bt == btDefault ? "default" : bed_type_slug(bt);
++        PrintSequence ps = plate->get_print_seq();
++        j["print_sequence"] = ps == PrintSequence::ByDefault ? "default" : (ps == PrintSequence::ByObject ? "by_object" : "by_layer");
++        j["locked"]   = plate->is_locked();
++        j["current"]  = i == pl.get_curr_plate_index();
++        json objs     = json::array();
++        for (size_t o = 0; o < p.model().objects.size(); ++o)
++            if (!p.model().objects[o]->instances.empty() && pl.find_instance((int) o, 0) == i) objs.push_back(o);
++        j["objects"]  = objs;
++        j["origin"]   = vec3(plate->get_origin());
++        j["sliced"]   = plate->is_slice_result_valid();
++        arr.push_back(j);
++    }
++    return arr;
++}
++
++json agent_selection_json()
++{
++    Plater          &p   = agent_plater();
++    const Selection &sel = p.canvas3D()->get_selection();
++    json             ids = json::array();
++    for (auto &kv : sel.get_content()) ids.push_back(kv.first);
++    return ids;
++}
++
++json agent_filaments_json()
++{
++    PresetBundle *pb     = wxGetApp().preset_bundle;
++    json          arr    = json::array();
++    const auto   *colors = pb->project_config.option<ConfigOptionStrings>("filament_colour");
++    const auto   *mixed  = pb->project_config.option<ConfigOptionBools>("filament_is_mixed");
++    for (size_t i = 0; i < pb->filament_presets.size(); ++i) {
++        json j;
++        j["slot"]   = i + 1;
++        j["preset"] = pb->filament_presets[i];
++        if (colors && i < colors->values.size()) j["color"] = colors->values[i];
++        if (const Preset *preset = pb->filaments.find_preset(pb->filament_presets[i], false)) {
++            if (auto *t = preset->config.option<ConfigOptionStrings>("filament_type"); t && !t->values.empty()) j["type"] = t->values.front();
++            j["compatible"] = preset->is_compatible;
++        }
++        j["mixed"] = mixed && i < mixed->values.size() && mixed->values[i];
++        arr.push_back(j);
++    }
++    return arr;
++}
++
++json agent_project_json()
++{
++    Plater &p = agent_plater();
++    json    j;
++    j["project_name"]    = into_u8(p.get_project_name());
++    j["project_path"]    = into_u8(p.get_project_filename(".3mf"));
++    j["unsaved_changes"] = p.is_project_dirty();
++    j["plates"]          = agent_plates_json();
++    json objs            = json::array();
++    for (size_t i = 0; i < p.model().objects.size(); ++i) objs.push_back(agent_object_json(i));
++    j["objects"]   = objs;
++    j["selection"] = agent_selection_json();
++    j["filaments"] = agent_filaments_json();
++    return j;
++}
++
++static const char *notification_level_name(NotificationManager::NotificationLevel l)
++{
++    using L = NotificationManager::NotificationLevel;
++    switch (l) {
++    case L::ErrorNotificationLevel: return "error";
++    case L::SeriousWarningNotificationLevel: return "serious_warning";
++    case L::WarningNotificationLevel: return "warning";
++    case L::ImportantNotificationLevel: return "important";
++    case L::ProgressBarNotificationLevel: return "progress";
++    case L::HintNotificationLevel: return "hint";
++    default: return "info";
++    }
++}
++
++json agent_notifications_json(bool errors_and_warnings_only)
++{
++    json arr = json::array();
++    NotificationManager *nm = agent_plater().get_notification_manager();
++    if (!nm) return arr;
++    using L = NotificationManager::NotificationLevel;
++    for (auto &n : nm->agent_active_notifications()) {
++        bool important = n.level == L::ErrorNotificationLevel || n.level == L::SeriousWarningNotificationLevel || n.level == L::WarningNotificationLevel;
++        if (errors_and_warnings_only && !important) continue;
++        if (n.text.empty()) continue;
++        arr.push_back({{"level", notification_level_name(n.level)}, {"type", int(n.type)}, {"text", n.text}});
++    }
++    return arr;
++}
++
++// ---------------------------------------------------------------- transforms
++
++static void require_prepare_idle(Plater &p)
++{
++    if (p.is_any_job_running())
++        throw AgentError("busy", "an arrange / orient job is still running", "", "Wait for it to finish and try again.");
++}
++
++static TransformationType world_relative()
++{
++    TransformationType t;
++    t.set_relative();
++    return t;
++}
++
++// The instance transformation of the selection, written back the way the Move/Rotate/Scale gizmos do.
++static void set_selected_instance_rotation(GLCanvas3D *canvas, const Vec3d &rotation_rad)
++{
++    Selection &selection = canvas->get_selection();
++    selection.setup_cache();
++    Geometry::Transformation trafo = selection.get_first_volume()->get_instance_transformation();
++    trafo.set_rotation(rotation_rad);
++    for (unsigned int idx : selection.get_volume_idxs())
++        const_cast<GLVolume *>(selection.get_volume(idx))->set_instance_transformation(trafo);
++    selection.synchronize_unselected_instances(Selection::SyncRotationType::GENERAL);
++    selection.synchronize_unselected_volumes();
++}
++
++static json do_object_transform(const AgentArgs &a)
++{
++    Plater &p   = agent_plater();
++    size_t  id  = agent_object_index(a);
++    require_prepare_idle(p);
++    ModelObject *mo = p.model().objects[id];
++    if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++
++    bool any = false;
++    for (const char *k : {"position", "move", "rotation_deg", "rotate_deg", "scale_percent", "scale", "size_mm"}) any |= a.has(k);
++    if (!any)
++        throw AgentError("invalid_param", "nothing to change", "", "Pass position, move, rotation_deg, rotate_deg, scale_percent, scale or size_mm.");
++
++    auto get3 = [&](const char *key, bool allow_partial, Vec3d cur) {
++        const json &j = a.get(key);
++        if (j.is_array() && j.size() == 3) {
++            for (int i = 0; i < 3; ++i) {
++                if (!j[i].is_number()) throw AgentError("invalid_param", std::string("`") + key + "` must hold numbers", key);
++                cur[i] = j[i].get<double>();
++            }
++            return cur;
++        }
++        if (!j.is_object()) throw AgentError("invalid_param", std::string("`") + key + "` must be {x, y, z} or [x, y, z]", key);
++        const char *names[3] = {"x", "y", "z"};
++        int         n        = 0;
++        for (int i = 0; i < 3; ++i)
++            if (j.contains(names[i]) && !j[names[i]].is_null()) {
++                if (!j[names[i]].is_number()) throw AgentError("invalid_param", std::string("`") + key + "." + names[i] + "` must be a number", key);
++                cur[i] = j[names[i]].get<double>();
++                ++n;
++            }
++        if (n == 0 || (!allow_partial && n < 3 && false)) throw AgentError("invalid_param", std::string("`") + key + "` needs x, y or z", key);
++        return cur;
++    };
++
++    agent_select_objects({id});
++    GLCanvas3D *canvas    = p.canvas3D();
++    Selection  &selection = canvas->get_selection();
++    PartPlateList &pl     = p.get_partplate_list();
++
++    // Scale first, then rotation, then position (so an absolute position is where the object ends up).
++    if (a.has("scale_percent") || a.has("scale") || a.has("size_mm")) {
++        // Target scale of the instance along its own axes (the Scale gizmo in object coordinates).
++        const Vec3d cur_scale = mo->instances[0]->get_scaling_factor();
++        Vec3d       target;
++        if (a.has("scale_percent")) {
++            double s = a.num("scale_percent");
++            if (s <= 0) throw AgentError("invalid_param", "`scale_percent` must be > 0", "scale_percent");
++            target = Vec3d::Ones() * (s / 100.0);
++        } else if (a.has("scale")) {
++            target = get3("scale", true, cur_scale * 100.0) / 100.0;
++        } else {
++            Vec3d cursz  = mo->instance_bounding_box(0).size();
++            Vec3d want   = get3("size_mm", true, cursz);
++            if (a.boolean_or("uniform", true)) {
++                // the first axis given decides the factor, as typing in one size field does
++                const json &j = a.get("size_mm");
++                int axis = 0;
++                if (j.is_object()) { for (int i = 2; i >= 0; --i) if (j.contains(std::string(1, "xyz"[i]))) axis = i; }
++                target = cur_scale * (want[axis] / cursz[axis]);
++            } else
++                target = cur_scale.cwiseProduct(want.cwiseQuotient(cursz));
++        }
++        for (int i = 0; i < 3; ++i)
++            if (!(target[i] > 0) || !std::isfinite(target[i])) throw AgentError("invalid_param", "the scale must be > 0");
++        TransformationType t;
++        t.set_instance();
++        t.set_relative();
++        selection.setup_cache();
++        selection.scale(target.cwiseQuotient(cur_scale), t);
++        canvas->do_scale(L("Set Scale"));
++    }
++    if (a.has("rotation_deg")) {
++        Vec3d cur = mo->instances[0]->get_transformation().get_rotation_by_quaternion() * (180. / M_PI);
++        Vec3d deg = get3("rotation_deg", true, cur);
++        set_selected_instance_rotation(canvas, deg * (M_PI / 180.0));
++        p.take_snapshot("set absolute orientation", UndoRedo::SnapshotType::GizmoAction);
++        canvas->do_rotate("");
++    }
++    if (a.has("rotate_deg")) {
++        Vec3d deg = get3("rotate_deg", true, Vec3d::Zero());
++        TransformationType t = world_relative();
++        if (selection.is_single_full_instance()) t.set_independent();
++        for (int i = 0; i < 3; ++i) {
++            if (std::abs(deg[i]) < 1e-9) continue;
++            Vec3d r = Vec3d::Zero();
++            r[i]    = deg[i] * (M_PI / 180.0);
++            selection.setup_cache();
++            selection.rotate(r, t);
++        }
++        p.take_snapshot(_u8L("Set Orientation"), UndoRedo::SnapshotType::GizmoAction);
++        canvas->do_rotate("");
++    }
++    if (a.has("position") || a.has("move")) {
++        Vec3d delta = Vec3d::Zero();
++        if (a.has("position")) {
++            int   plate  = pl.find_instance((int) id, 0);
++            Vec3d origin = plate >= 0 ? pl.get_plate(plate)->get_origin() : Vec3d::Zero();
++            origin.z()   = 0;
++            Vec3d cur    = mo->instances[0]->get_offset() - origin;
++            Vec3d target = get3("position", true, cur);
++            delta        = target - cur;
++        }
++        if (a.has("move")) {
++            const json &j = a.get("move");
++            if (!j.is_object()) throw AgentError("invalid_param", "`move` must be {dx, dy, dz}", "move");
++            const char *names[3] = {"dx", "dy", "dz"};
++            for (int i = 0; i < 3; ++i)
++                if (j.contains(names[i]) && j[names[i]].is_number()) delta[i] += j[names[i]].get<double>();
++        }
++        if (delta.norm() > 1e-9) {
++            selection.setup_cache();
++            selection.translate(delta, world_relative());
++            p.take_snapshot("Set Position", UndoRedo::SnapshotType::GizmoAction);
++            canvas->do_move("");
++        }
++    }
++    return agent_object_json(id);
++}
++
++// Largest flat face of the object's convex hull (as the Lay on Face gizmo finds its planes).
++static Vec3d largest_face_normal(const ModelObject *mo)
++{
++    TriangleMesh ch;
++    for (const ModelVolume *vol : mo->volumes) {
++        if (vol->type() != ModelVolumeType::MODEL_PART) continue;
++        TriangleMesh vol_ch = vol->get_convex_hull();
++        vol_ch.transform(vol->get_matrix());
++        ch.merge(vol_ch);
++    }
++    ch = ch.convex_hull_3d();
++    const std::vector<Vec3f> normals = its_face_normals(ch.its);
++    std::vector<std::pair<Vec3d, double>> groups; // normal, area (in world scale)
++    const Transform3d inst = mo->instances.front()->get_transformation().get_matrix_no_offset();
++    for (size_t f = 0; f < ch.its.indices.size(); ++f) {
++        const auto &tri = ch.its.indices[f];
++        Vec3d a = inst * ch.its.vertices[tri[0]].cast<double>();
++        Vec3d b = inst * ch.its.vertices[tri[1]].cast<double>();
++        Vec3d c = inst * ch.its.vertices[tri[2]].cast<double>();
++        double area = 0.5 * (b - a).cross(c - a).norm();
++        Vec3d  n    = normals[f].cast<double>();
++        if (n.norm() < 1e-9) continue;
++        n.normalize();
++        bool found = false;
++        for (auto &g : groups)
++            if (g.first.dot(n) > std::cos(1.0 * M_PI / 180.0)) { g.second += area; found = true; break; }
++        if (!found) groups.push_back({n, area});
++    }
++    if (groups.empty()) throw AgentError("failed", "the object has no flat face");
++    auto best = std::max_element(groups.begin(), groups.end(), [](auto &x, auto &y) { return x.second < y.second; });
++    return best->first;
++}
++
++// ---------------------------------------------------------------- registration
++
++void register_agent_tools_prepare(AgentServer &s)
++{
++    // ---------------- project files
++    agent_add_tool(s, "project_new", [](const AgentArgs &a) -> AgentReply {
++        Plater &p = agent_plater();
++        if (p.is_project_dirty() && !p.model().objects.empty())
++            a.require_confirm("The current project has unsaved changes that will be lost.");
++        if (a.boolean_or("discard_preset_changes", false)) {
++            for (Tab *tab : wxGetApp().tabs_list)
++                if (tab->current_preset_is_dirty()) tab->m_presets->discard_current_changes();
++            wxGetApp().load_current_presets(false);
++        }
++        p.new_project(true);
++        return json{{"ok", true}, {"project", agent_project_json()}};
++    });
++
++    agent_add_tool(s, "project_open", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p    = agent_plater();
++        std::string path = a.str("path");
++        if (!fs::exists(fs::path(path))) throw AgentError("not_found", "no file at " + path, "path");
++        if (!boost::iends_with(path, ".3mf"))
++            throw AgentError("invalid_param", "a project is a .3mf file", "path", "Import STL/STEP/OBJ files with project_import.");
++        if (p.is_project_dirty() && !p.model().objects.empty())
++            a.require_confirm("The current project has unsaved changes that will be lost.");
++        // Presets edited in the current project are replaced by the project's ones.
++        for (Tab *tab : wxGetApp().tabs_list)
++            if (tab->current_preset_is_dirty()) tab->m_presets->discard_current_changes();
++        int res;
++        {
++            AgentModalScope discard(wxID_NO); // "save the current project first?" -> no (confirmed above)
++            res = p.load_project(from_u8(path));
++        }
++        if (res == wxID_CANCEL) throw AgentError("failed", "the project was not opened", "path");
++        if (p.model().objects.empty() && p.get_partplate_list().get_plate_count() <= 1 && !p.is_gcode_3mf())
++            ; // an empty project is still a project
++        return agent_project_json();
++    });
++
++    agent_add_tool(s, "project_save", [](const AgentArgs &a) -> AgentReply {
++        Plater &p = agent_plater();
++        bool    save_as = a.has("path");
++        if (save_as) {
++            std::string path = a.str("path");
++            if (!boost::iends_with(path, ".3mf")) path += ".3mf";
++            fs::path dir = fs::path(path).parent_path();
++            if (!dir.empty() && !fs::exists(dir)) throw AgentError("not_found", "the folder " + dir.string() + " does not exist", "path");
++            if (fs::exists(fs::path(path)) && into_u8(p.get_project_filename(".3mf")) != path && !a.boolean_or("overwrite", false))
++                throw AgentError("exists", path + " already exists", "path", "Pass \"overwrite\": true to replace it.");
++            agent_set_file_path(from_u8(path));
++        } else if (p.get_project_filename(".3mf").IsEmpty())
++            throw AgentError("invalid_param", "the project has never been saved: give a `path`", "path");
++        int res = p.save_project(save_as);
++        agent_clear_file_path();
++        if (res != wxID_YES) throw AgentError("failed", "the project was not saved");
++        return json{{"path", into_u8(p.get_project_filename(".3mf"))}, {"unsaved_changes", p.is_project_dirty()}};
++    });
++
++    agent_add_tool(s, "project_import", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p     = agent_plater();
++        const json &paths = a.get("paths");
++        std::vector<fs::path> files;
++        if (paths.is_string()) files.emplace_back(paths.get<std::string>());
++        else if (paths.is_array()) {
++            for (auto &v : paths) {
++                if (!v.is_string()) throw AgentError("invalid_param", "`paths` must be file paths", "paths");
++                files.emplace_back(v.get<std::string>());
++            }
++        } else
++            throw AgentError("invalid_param", "`paths` is required: a list of files to import", "paths");
++        if (files.empty()) throw AgentError("invalid_param", "`paths` is empty", "paths");
++        for (auto &f : files) {
++            if (!fs::exists(f)) throw AgentError("not_found", "no file at " + f.string(), "paths");
++            std::string ext = agent_lower(f.extension().string());
++            static const std::vector<std::string> ok = {".stl", ".3mf", ".step", ".stp", ".obj", ".amf", ".svg", ".oltp", ".drc", ".ply"};
++            if (std::find(ok.begin(), ok.end(), ext) == ok.end())
++                throw AgentError("invalid_param", "can't import " + f.filename().string(), "paths", "Supported: stl, 3mf, step/stp, obj, amf, svg.");
++        }
++        require_prepare_idle(p);
++        if (!p.is_view3D_shown()) wxGetApp().mainframe->select_tab(size_t(MainFrame::tp3DEditor));
++        agent_select_none();
++        size_t before = p.model().objects.size();
++
++        // As Plater::add_model() (Import 3MF/STL/STEP/SVG/OBJ/AMF), with "separate objects" for several files.
++        std::vector<fs::path> models, svgs;
++        for (auto &f : files) (agent_lower(f.extension().string()) == ".svg" ? svgs : models).push_back(f);
++        if (!models.empty()) {
++            std::string label = models.size() == 1 ? "Import Object: " : "Import Objects: ";
++            for (size_t i = 0; i < models.size(); ++i) label += (i ? ", " : "") + models[i].filename().string();
++            Plater::TakeSnapshot snapshot(&p, label);
++            auto res = p.load_files(models, LoadStrategy::LoadModel, false);
++            if (!res.empty() && p.get_project_name() == _L("Untitled")) p.set_project_filename(from_u8(models[0].string()));
++        }
++        if (!svgs.empty()) {
++            wxArrayString arr;
++            for (auto &f : svgs) arr.Add(from_u8(f.string()));
++            p.load_svg(arr, true);
++        }
++        wxGetApp().mainframe->update_title();
++        json objs = json::array();
++        for (size_t i = before; i < p.model().objects.size(); ++i) objs.push_back(agent_object_json(i));
++        if (objs.empty())
++            throw AgentError("failed", "nothing was imported", "paths", "Check that the files contain geometry.");
++        return json{{"objects", objs}, {"warnings", agent_notifications_json()}};
++    });
++
++    agent_add_tool(s, "project_export", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p      = agent_plater();
++        std::string format = agent_lower(a.str("format"));
++        std::string path   = a.str("path");
++        if (p.model().objects.empty()) throw AgentError("invalid_state", "the project has no objects to export");
++        bool overwrite = a.boolean_or("overwrite", false);
++        auto check_target = [&](const std::string &f) {
++            fs::path dir = fs::path(f).parent_path();
++            if (!dir.empty() && !fs::exists(dir)) throw AgentError("not_found", "the folder " + dir.string() + " does not exist", "path");
++            if (fs::exists(fs::path(f)) && !overwrite) throw AgentError("exists", f + " already exists", "path", "Pass \"overwrite\": true to replace it.");
++        };
++        if (format == "3mf") {
++            // File > Export > Export all objects as 3MF: the project 3MF (settings and plates included).
++            if (!boost::iends_with(path, ".3mf")) path += ".3mf";
++            check_target(path);
++            int plate = a.has("plate") ? agent_plate_index(a) : -1;
++            auto strategy = SaveStrategy::SplitModel | SaveStrategy::ShareMesh | SaveStrategy::Silence;
++            if (p.export_3mf(fs::path(path), strategy, plate) < 0) throw AgentError("failed", "the 3MF was not written", "path");
++            return json{{"path", path}};
++        }
++        if (format == "generic_3mf") {
++            if (!boost::iends_with(path, ".3mf")) path += ".3mf";
++            check_target(path);
++            agent_set_file_path(from_u8(path));
++            p.export_core_3mf();
++            agent_clear_file_path();
++            if (!fs::exists(fs::path(path))) throw AgentError("failed", "the 3MF was not written", "path");
++            return json{{"path", path}};
++        }
++        if (format == "stl") {
++            if (!boost::iends_with(path, ".stl")) path += ".stl";
++            check_target(path);
++            agent_select_none();
++            agent_set_file_path(from_u8(path));
++            p.export_stl(false, false, false);
++            agent_clear_file_path();
++            if (!fs::exists(fs::path(path))) throw AgentError("failed", "the STL was not written", "path");
++            return json{{"path", path}};
++        }
++        if (format == "stls") {
++            // one STL per object into the folder `path`
++            if (!fs::is_directory(fs::path(path))) throw AgentError("not_found", "`path` must be an existing folder for format stls", "path");
++            std::set<std::string> before;
++            for (auto &e : fs::directory_iterator(path)) before.insert(e.path().string());
++            agent_select_none();
++            agent_set_file_path(from_u8(path));
++            p.export_stl(false, false, true);
++            agent_clear_file_path();
++            json files = json::array();
++            for (auto &e : fs::directory_iterator(path))
++                if (boost::iends_with(e.path().string(), ".stl") && !before.count(e.path().string())) files.push_back(e.path().string());
++            return json{{"path", path}, {"files", files}};
++        }
++        throw AgentError("invalid_param", "unknown format " + format, "format", "Use 3mf, generic_3mf, stl or stls.");
++    });
++
++    agent_add_tool(s, "project_objects", [](const AgentArgs &) -> AgentReply { return agent_project_json(); });
++
++    // ---------------- selection / objects
++    agent_add_tool(s, "object_select", [](const AgentArgs &a) -> AgentReply {
++        Plater &p = agent_plater();
++        if (a.boolean_or("none", false)) agent_select_none();
++        else if (a.boolean_or("all", false)) {
++            if (!p.is_view3D_shown()) p.select_view_3D("3D");
++            p.select_all();
++        } else if (a.has("ids")) agent_select_objects(agent_object_ids(a));
++        else if (a.has("id")) agent_select_objects({agent_object_index(a)});
++        else throw AgentError("invalid_param", "pass ids, all: true or none: true");
++        return json{{"selection", agent_selection_json()}};
++    });
++
++    agent_add_tool(s, "object_delete", [](const AgentArgs &a) -> AgentReply {
++        Plater &p = agent_plater();
++        require_prepare_idle(p);
++        if (a.boolean_or("all", false)) {
++            a.require_confirm("Every object of the project will be deleted.");
++            p.delete_all_objects_from_model();
++        } else {
++            std::vector<size_t> ids = a.has("ids") ? agent_object_ids(a) : std::vector<size_t>{agent_object_index(a)};
++            if (ids.empty()) throw AgentError("invalid_param", "`ids` is empty", "ids");
++            agent_select_objects(ids);
++            p.remove_selected();
++        }
++        return json{{"remaining", p.model().objects.size()}};
++    });
++
++    agent_add_tool(s, "object_transform", [](const AgentArgs &a) -> AgentReply { return do_object_transform(a); });
++
++    agent_add_tool(s, "object_clone", [](const AgentArgs &a) -> AgentReply {
++        Plater &p     = agent_plater();
++        size_t  id    = agent_object_index(a);
++        int     count = a.int_or("count", 1);
++        if (count < 1 || count > 1000) throw AgentError("invalid_param", "`count` must be 1..1000", "count");
++        require_prepare_idle(p);
++        size_t before = p.model().objects.size();
++        agent_select_objects({id});
++        // Clone (Ctrl+K) without its "Number of copies" prompt.
++        p.canvas3D()->get_selection().clone(count);
++        json ids = json::array();
++        for (size_t i = before; i < p.model().objects.size(); ++i) ids.push_back(i);
++        return json{{"ids", ids}};
++    });
++
++    agent_add_tool(s, "object_rename", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p    = agent_plater();
++        size_t      id   = agent_object_index(a);
++        std::string name = a.str("name");
++        if (name.empty()) throw AgentError("invalid_param", "`name` is empty", "name");
++        if (Plater::has_illegal_filename_characters(name))
++            throw AgentError("invalid_param", "the name has characters that are not allowed: <>:/\\|?*\"", "name");
++        ObjectList          *ol    = wxGetApp().obj_list();
++        ObjectDataViewModel *model = ol->GetModel();
++        wxDataViewItem       item  = model->GetItemById(int(id));
++        if (!item.IsOk()) throw AgentError("failed", "the object is not in the object list");
++        if (model->SetName(from_u8(name), item)) ol->update_name_in_model(item);
++        (void) p;
++        return agent_object_json(id);
++    });
++
++    agent_add_tool(s, "object_mirror", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p    = agent_plater();
++        size_t      id   = agent_object_index(a);
++        std::string axis = agent_lower(a.str("axis"));
++        Axis        ax   = axis == "x" ? X : axis == "y" ? Y : axis == "z" ? Z : Axis(-1);
++        if (int(ax) < 0) throw AgentError("invalid_param", "`axis` must be x, y or z", "axis");
++        require_prepare_idle(p);
++        agent_select_objects({id});
++        p.mirror(ax);
++        return agent_object_json(id);
++    });
++
++    agent_add_tool(s, "object_split", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p  = agent_plater();
++        size_t      id = agent_object_index(a);
++        std::string to = agent_lower(a.str_or("to", "objects"));
++        require_prepare_idle(p);
++        ModelObject *mo     = p.model().objects[id];
++        size_t       before = p.model().objects.size();
++        agent_select_objects({id});
++        if (to == "objects") {
++            p.split_object(mo, true);
++            if (p.model().objects.size() <= before)
++                throw AgentError("failed", "the object couldn't be split", "id", "It has only one connected piece.");
++            // split removes the object and appends the pieces at the end
++            json ids = json::array();
++            for (size_t i = before - 1; i < p.model().objects.size(); ++i) ids.push_back(i);
++            return json{{"ids", ids}, {"objects", p.model().objects.size()}};
++        }
++        if (to == "parts") {
++            size_t parts_before = mo->volumes.size();
++            wxGetApp().obj_list()->split(true);
++            if (mo->volumes.size() <= parts_before)
++                throw AgentError("failed", "the object couldn't be split into parts", "id", "It has only one connected piece.");
++            return agent_object_json(id);
++        }
++        throw AgentError("invalid_param", "`to` must be objects or parts", "to");
++    });
++
++    agent_add_tool(s, "object_add_shape", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p     = agent_plater();
++        std::string shape = agent_lower(a.str("shape"));
++        static const std::vector<std::pair<std::string, std::string>> shapes = {
++            {"cube", "Cube"}, {"cylinder", "Cylinder"}, {"hexagonal_prism", "Hexagonal Prism"}, {"sphere", "Sphere"}, {"cone", "Cone"},
++            {"double_tear_romboid_cylinder", "Double Tear Romboid Cylinder"}, {"disc", "Disc"}, {"torus", "Torus"},
++            {"rounded_rectangle", "Rounded Rectangle"}, {"teardrop", "TearDrop"}, {"bambu_cube", "Bambu Cube"}, {"bambu_cube_v2", "Bambu Cube V2"},
++            {"3dbenchy", "3DBenchy"}, {"benchy", "3DBenchy"}, {"ksr_fdmtest", "ksr FDMTest"}};
++        std::replace(shape.begin(), shape.end(), ' ', '_');
++        std::string type_name;
++        for (auto &kv : shapes) if (kv.first == shape) type_name = kv.second;
++        if (type_name.empty()) {
++            std::string list;
++            for (auto &kv : shapes) list += (list.empty() ? "" : ", ") + kv.first;
++            throw AgentError("invalid_param", "unknown shape " + shape, "shape", "Shapes: " + list);
++        }
++        require_prepare_idle(p);
++        if (!p.is_view3D_shown()) wxGetApp().mainframe->select_tab(size_t(MainFrame::tp3DEditor));
++        agent_select_none();
++        size_t before = p.model().objects.size();
++        wxGetApp().obj_list()->load_generic_subobject(type_name, ModelVolumeType::INVALID);
++        if (p.model().objects.size() <= before) throw AgentError("failed", "the shape was not added");
++        size_t id = p.model().objects.size() - 1;
++        if (a.has("size_mm")) {
++            json args = {{"id", id}};
++            const json &sz = a.get("size_mm");
++            if (sz.is_number()) {
++                // the largest dimension becomes size_mm
++                Vec3d cur = p.model().objects[id]->instance_bounding_box(0).size();
++                int axis = cur.x() >= cur.y() && cur.x() >= cur.z() ? 0 : (cur.y() >= cur.z() ? 1 : 2);
++                args["size_mm"] = json::object({{std::string(1, "xyz"[axis]), sz.get<double>()}});
++            } else
++                args["size_mm"] = sz;
++            if (a.has("uniform")) args["uniform"] = a.get("uniform");
++            do_object_transform(AgentArgs(args));
++        }
++        return json{{"id", id}, {"object", agent_object_json(id)}};
++    });
++
++    agent_add_tool(s, "object_set_filament", [](const AgentArgs &a) -> AgentReply {
++        Plater &p    = agent_plater();
++        size_t  id   = agent_object_index(a);
++        int     slot = a.int_or("slot", -1);
++        size_t  nfil = wxGetApp().preset_bundle->filament_presets.size();
++        if (slot < 1 || slot > int(nfil))
++            throw AgentError("invalid_param", "`slot` must be 1.." + std::to_string(nfil), "slot", "List filament slots with filament_list.");
++        ModelObject         *mo    = p.model().objects[id];
++        ObjectList          *ol    = wxGetApp().obj_list();
++        ObjectDataViewModel *model = ol->GetModel();
++        wxDataViewItem       item;
++        if (a.has("part")) {
++            int part = a.int_or("part", -1);
++            if (part < 0 || part >= int(mo->volumes.size())) throw AgentError("not_found", "the object has no part " + a.str("part"), "part");
++            if (mo->volumes.size() == 1) item = model->GetItemById(int(id));
++            else item = model->GetItemByVolumeId(int(id), part);
++        } else
++            item = model->GetItemById(int(id));
++        if (!item.IsOk()) throw AgentError("failed", "the object is not in the object list");
++        // As "Change filament" in the object list's context menu.
++        ol->select_item(item);
++        ol->set_extruder_for_selected_items(slot);
++        return agent_object_json(id);
++    });
++
++    agent_add_tool(s, "object_move_to_plate", [](const AgentArgs &a) -> AgentReply {
++        Plater        &p     = agent_plater();
++        size_t         id    = agent_object_index(a);
++        int            plate = agent_plate_index(a);
++        PartPlateList &pl    = p.get_partplate_list();
++        require_prepare_idle(p);
++        ModelObject *mo  = p.model().objects[id];
++        int          cur = pl.find_instance(int(id), 0);
++        Vec3d        from = cur >= 0 ? pl.get_plate(cur)->get_origin() : Vec3d::Zero();
++        Vec3d        to   = pl.get_plate(plate)->get_origin();
++        Vec3d        delta(to.x() - from.x(), to.y() - from.y(), 0);
++        if (cur < 0) {
++            // outside every plate: center it on the target plate
++            Vec3d c = mo->instance_bounding_box(0).center();
++            Vec3d tc = pl.get_plate(plate)->get_center_origin();
++            delta    = Vec3d(tc.x() - c.x(), tc.y() - c.y(), 0);
++        }
++        if (cur != plate) {
++            agent_select_objects({id});
++            Selection &sel = p.canvas3D()->get_selection();
++            sel.setup_cache();
++            sel.translate(delta, world_relative());
++            p.canvas3D()->do_move(L("Move Object"));
++        }
++        return agent_object_json(id);
++    });
++
++    agent_add_tool(s, "object_lay_on_face", [](const AgentArgs &a) -> AgentReply {
++        Plater &p  = agent_plater();
++        size_t  id = agent_object_index(a);
++        require_prepare_idle(p);
++        ModelObject *mo = p.model().objects[id];
++        if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++        Vec3d normal = largest_face_normal(mo);
++        agent_select_objects({id});
++        Selection &sel = p.canvas3D()->get_selection();
++        if (!sel.is_single_full_instance()) {
++            sel.clear();
++            sel.add_instance((unsigned int) id, 0, true);
++            wxGetApp().obj_list()->update_selections();
++        }
++        // the normal is in object coordinates, as the gizmo's planes
++        Vec3d obj_normal = normal.normalized(); // convex hull normals are in object coordinates
++        p.canvas3D()->do_flatten(obj_normal, L("Tool-Lay on Face"));
++        return agent_object_json(id);
++    });
++
++    // ---------------- arrange / orient (UI jobs; wait for them)
++    agent_add_tool(s, "arrange", [](const AgentArgs &a) -> AgentReply {
++        bool   one_plate = a.has("plate");
++        bool   ok        = true;
++        double timeout   = a.num_or("timeout_s", 120);
++        agent_gui([&]() {
++            Plater &p = agent_plater();
++            require_prepare_idle(p);
++            if (p.model().objects.empty()) throw AgentError("invalid_state", "there are no objects to arrange");
++            int plate = one_plate ? agent_plate_index(a) : -1;
++            GLCanvas3D::ArrangeSettings &st = p.canvas3D()->get_arrange_settings();
++            if (a.has("spacing_mm")) {
++                double d = a.num("spacing_mm");
++                if (d < 0 || d > 100) throw AgentError("invalid_param", "`spacing_mm` must be 0..100 (0 = auto)", "spacing_mm");
++                st.distance = float(d);
++            }
++            if (a.has("allow_rotation")) st.enable_rotation = a.boolean_or("allow_rotation", false);
++            if (!p.is_view3D_shown()) wxGetApp().mainframe->select_tab(size_t(MainFrame::tp3DEditor));
++            if (one_plate) {
++                // plate toolbar "Arrange plate"
++                if (p.select_plate(plate) != 0) throw AgentError("failed", "couldn't select the plate", "plate");
++                p.set_prepare_state(Job::PREPARE_STATE_MENU);
++            } else {
++                agent_select_none();
++                p.set_prepare_state(Job::PREPARE_STATE_DEFAULT);
++            }
++            p.arrange();
++        });
++        ok = agent_wait_until([]() { return !agent_plater().is_any_job_running(); }, timeout);
++        json res;
++        agent_gui([&]() {
++            json pos = json::array();
++            for (size_t i = 0; i < agent_plater().model().objects.size(); ++i) {
++                json o = agent_object_json(i);
++                pos.push_back({{"id", i}, {"plate", o["plate"]}, {"position", o.value("position", json())}, {"rotation_deg", o.value("rotation_deg", json())}});
++            }
++            res = {{"positions", pos}, {"plates", agent_plates_json().size()}, {"finished", ok}};
++        });
++        if (!ok) throw AgentError("timeout", "arranging is still running", "timeout_s");
++        return res;
++    }, AgentThread::Worker);
++
++    agent_add_tool(s, "orient", [](const AgentArgs &a) -> AgentReply {
++        double timeout = a.num_or("timeout_s", 300);
++        std::vector<size_t> ids;
++        agent_gui([&]() {
++            Plater &p = agent_plater();
++            require_prepare_idle(p);
++            if (p.model().objects.empty()) throw AgentError("invalid_state", "there are no objects to orient");
++            ids = agent_object_ids(a);
++            if (!p.is_view3D_shown()) wxGetApp().mainframe->select_tab(size_t(MainFrame::tp3DEditor));
++            if (a.has("plate")) {
++                if (p.select_plate(agent_plate_index(a)) != 0) throw AgentError("failed", "couldn't select the plate", "plate");
++                p.set_prepare_state(Job::PREPARE_STATE_MENU);
++            } else {
++                // toolbar Auto Orient: the selection, or everything when nothing is selected
++                if (a.has("ids")) agent_select_objects(ids);
++                p.set_prepare_state(Job::PREPARE_STATE_DEFAULT);
++            }
++            p.orient();
++        });
++        bool ok = agent_wait_until([]() { return !agent_plater().is_any_job_running(); }, timeout);
++        json res;
++        agent_gui([&]() {
++            json rots = json::array();
++            for (size_t i = 0; i < agent_plater().model().objects.size(); ++i) {
++                if (!ids.empty() && std::find(ids.begin(), ids.end(), i) == ids.end()) continue;
++                json o = agent_object_json(i);
++                rots.push_back({{"id", i}, {"rotation_deg", o.value("rotation_deg", json())}, {"size_mm", o.value("size_mm", json())}});
++            }
++            res = {{"rotations", rots}, {"finished", ok}};
++        });
++        if (!ok) throw AgentError("timeout", "orienting is still running", "timeout_s");
++        return res;
++    }, AgentThread::Worker);
++
++    // ---------------- plates
++    agent_add_tool(s, "plate_add", [](const AgentArgs &) -> AgentReply {
++        Plater &p = agent_plater();
++        if (!p.can_add_plate()) throw AgentError("invalid_state", "no more plates can be added");
++        // the plate toolbar's "Add plate"
++        SimpleEvent evt(EVT_GLTOOLBAR_ADD_PLATE);
++        p.canvas3D()->get_wxglcanvas()->GetEventHandler()->ProcessEvent(evt);
++        return json{{"plates", agent_plates_json()}};
++    });
++
++    agent_add_tool(s, "plate_delete", [](const AgentArgs &a) -> AgentReply {
++        Plater &p     = agent_plater();
++        int     plate = agent_plate_index(a);
++        if (p.get_partplate_list().get_plate_count() <= 1) throw AgentError("invalid_state", "the last plate can't be deleted");
++        size_t objs = 0;
++        for (size_t o = 0; o < p.model().objects.size(); ++o)
++            if (p.get_partplate_list().find_instance(int(o), 0) == plate) ++objs;
++        a.require_confirm("Plate " + std::to_string(plate) + (objs ? " and its " + std::to_string(objs) + " objects" : std::string()) + " will be deleted.");
++        p.delete_plate(plate);
++        return json{{"plates", agent_plates_json()}};
++    });
++
++    agent_add_tool(s, "plate_select", [](const AgentArgs &a) -> AgentReply {
++        Plater &p     = agent_plater();
++        int     plate = agent_plate_index(a);
++        if (a.has("plate") == false) throw AgentError("invalid_param", "`plate` is required", "plate");
++        if (p.is_preview_shown()) p.select_sliced_plate(plate);
++        else p.select_plate(plate);
++        return json{{"plates", agent_plates_json()}};
++    });
++
++    agent_add_tool(s, "plate_settings", [](const AgentArgs &a) -> AgentReply {
++        Plater        &p     = agent_plater();
++        int            plate = agent_plate_index(a);
++        PartPlateList &pl    = p.get_partplate_list();
++        PartPlate     *pp    = pl.get_plate(plate);
++        bool           changed = false;
++        if (a.has("name")) {
++            std::string name = a.str("name");
++            if (name != pp->get_plate_name()) {
++                p.take_snapshot("Rename Plate");
++                pp->set_plate_name(name);
++                if (auto *ol = wxGetApp().obj_list()) ol->GetModel()->SetCurSelectedPlateFullName(plate, name);
++                changed = true;
++            }
++        }
++        if (a.has("locked")) {
++            bool l = a.boolean_or("locked", false);
++            if (l != pp->is_locked()) { pp->lock(l); changed = true; }
++        }
++        bool settings = a.has("bed_type") || a.has("print_sequence");
++        if (settings) {
++            // As the Plate Settings dialog's OK (Plater::open_platesettings_dialog).
++            if (a.has("bed_type")) {
++                std::string want = agent_lower(a.str("bed_type"));
++                std::replace(want.begin(), want.end(), ' ', '_');
++                BedType bt = BedType(-1);
++                if (want == "default" || want == "same_as_global" || want == "default_plate") bt = btDefault;
++                for (auto &kv : ConfigOptionEnum<BedType>::get_enum_values()) {
++                    std::string s2 = agent_lower(kv.first);
++                    std::replace(s2.begin(), s2.end(), ' ', '_');
++                    if (s2 == want) bt = BedType(kv.second);
++                }
++                if (int(bt) < 0)
++                    throw AgentError("invalid_param", "unknown bed type " + a.str("bed_type"), "bed_type",
++                                     "Use default, cool_plate, engineering_plate, high_temp_plate, textured_pei_plate, supertack_plate or 3d_effect_plate.");
++                if (bt != pp->get_bed_type()) {
++                    pp->set_bed_type(bt);
++                    changed = true;
++                }
++            }
++            if (a.has("print_sequence")) {
++                std::string ps = agent_lower(a.str("print_sequence"));
++                std::replace(ps.begin(), ps.end(), ' ', '_');
++                PrintSequence seq = ps == "by_layer" ? PrintSequence::ByLayer : ps == "by_object" ? PrintSequence::ByObject :
++                                    (ps == "default" || ps == "same_as_global") ? PrintSequence::ByDefault : PrintSequence::Count;
++                if (seq == PrintSequence::Count) throw AgentError("invalid_param", "`print_sequence` must be by_layer, by_object or default", "print_sequence");
++                pp->set_print_seq(seq);
++                changed = true;
++            }
++            p.update_project_dirty_from_presets();
++            p.set_plater_dirty(true);
++            auto plate_config = *(pp->config());
++            p.config_change_notification(plate_config, std::string("print_sequence"));
++            p.update();
++            wxGetApp().obj_list()->update_selections();
++        } else if (changed)
++            p.set_plater_dirty(true);
++        p.get_current_canvas3D()->set_as_dirty();
++        return agent_plates_json().at(plate);
++    });
++
++    // ---------------- view / undo
++    agent_add_tool(s, "view_camera", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p    = agent_plater();
++        std::string view = agent_lower(a.str_or("view", "iso"));
++        static const std::vector<std::string> views = {"iso", "top", "bottom", "front", "rear", "left", "right", "topfront"};
++        if (std::find(views.begin(), views.end(), view) == views.end())
++            throw AgentError("invalid_param", "unknown view " + view, "view", "Use iso, top, bottom, front, rear, left, right or topfront.");
++        p.select_view(view);
++        if (a.boolean_or("fit", true)) {
++            GLCanvas3D *c = p.get_current_canvas3D();
++            if (p.is_preview_shown()) c->zoom_to_gcode();
++            else if (!p.model().objects.empty()) c->zoom_to_volumes();
++            else c->zoom_to_plate();
++        }
++        p.get_current_canvas3D()->set_as_dirty();
++        p.get_current_canvas3D()->request_extra_frame();
++        return json{{"ok", true}, {"view", view}};
++    });
++
++    agent_add_tool(s, "undo", [](const AgentArgs &) -> AgentReply {
++        Plater &p = agent_plater();
++        if (!p.can_undo()) throw AgentError("invalid_state", "there is nothing to undo");
++        std::string what;
++        p.undo_redo_topmost_string_getter(true, what);
++        p.undo();
++        return json{{"ok", true}, {"undone", what}};
++    });
++
++    agent_add_tool(s, "redo", [](const AgentArgs &) -> AgentReply {
++        Plater &p = agent_plater();
++        if (!p.can_redo()) throw AgentError("invalid_state", "there is nothing to redo");
++        std::string what;
++        p.undo_redo_topmost_string_getter(false, what);
++        p.redo();
++        return json{{"ok", true}, {"redone", what}};
++    });
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsPresets.cpp b/src/slic3r/GUI/AgentToolsPresets.cpp
+new file mode 100644
+index 0000000..2f0f5b3
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsPresets.cpp
+@@ -0,0 +1,631 @@
++// Agent tools: presets (printer / filament / process), filament slots, settings, per-object settings.
++// Preset choices go through the sidebar combos and the settings Tabs, values through the Tab's edited
++// preset (so they show as modified, as typing in a field does).
++#include "AgentToolsCommon.hpp"
++
++#include <boost/algorithm/string.hpp>
++#include <boost/any.hpp>
++
++#include "GUI.hpp"
++#include "GUI_App.hpp"
++#include "GUI_ObjectList.hpp"
++#include "MainFrame.hpp"
++#include "Plater.hpp"
++#include "PartPlate.hpp"
++#include "Tab.hpp"
++#include "PresetComboBoxes.hpp"
++#include "slic3r/Utils/UndoRedo.hpp"
++#include "libslic3r/AppConfig.hpp"
++#include "libslic3r/Model.hpp"
++#include "libslic3r/PresetBundle.hpp"
++#include "libslic3r/PrintConfig.hpp"
++
++namespace Slic3r { namespace GUI {
++
++namespace {
++
++Preset::Type preset_type(const std::string &kind_in, const char *param = "kind")
++{
++    std::string kind = agent_lower(kind_in);
++    if (kind == "printer" || kind == "machine") return Preset::TYPE_PRINTER;
++    if (kind == "filament") return Preset::TYPE_FILAMENT;
++    if (kind == "process" || kind == "print") return Preset::TYPE_PRINT;
++    throw AgentError("invalid_param", "`" + std::string(param) + "` must be printer, filament or process", param);
++}
++
++const char *kind_name(Preset::Type t)
++{
++    return t == Preset::TYPE_PRINTER ? "printer" : t == Preset::TYPE_FILAMENT ? "filament" : "process";
++}
++
++PresetCollection &collection(Preset::Type t)
++{
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    if (t == Preset::TYPE_PRINTER) return pb->printers;
++    if (t == Preset::TYPE_FILAMENT) return pb->filaments;
++    return pb->prints;
++}
++
++Tab *tab_of(Preset::Type t)
++{
++    Tab *tab = wxGetApp().get_tab(t);
++    if (!tab) throw AgentError("not_ready", "the settings tab is not ready");
++    return tab;
++}
++
++// Full preset name from a name or alias.
++std::string resolve_preset_name(Preset::Type t, const std::string &name)
++{
++    PresetCollection &c = collection(t);
++    if (c.find_preset(name, false)) return name;
++    std::string n = wxGetApp().preset_bundle->get_preset_name_by_alias(t, name);
++    if (c.find_preset(n, false)) return n;
++    throw AgentError("not_found", std::string("no ") + kind_name(t) + " preset named \"" + name + "\"", "name",
++                     std::string("List them with preset_list {\"kind\": \"") + kind_name(t) + "\"}.");
++}
++
++int slot_arg(const AgentArgs &a, bool required)
++{
++    size_t n = wxGetApp().preset_bundle->filament_presets.size();
++    if (!a.has("slot")) {
++        if (required) throw AgentError("invalid_param", "`slot` (1.." + std::to_string(n) + ") is required", "slot");
++        return 0;
++    }
++    int s = a.int_or("slot", 0);
++    if (s < 1 || s > int(n)) throw AgentError("not_found", "there is no filament slot " + a.str("slot") + " (1.." + std::to_string(n) + ")", "slot",
++                                              "List slots with filament_list.");
++    return s;
++}
++
++// Make the Filament settings tab edit `slot` (as the slot's "edit" button does).
++void edit_filament_slot(int slot)
++{
++    auto &combos = wxGetApp().sidebar().combos_filament();
++    if (slot < 1 || slot > int(combos.size()))
++        throw AgentError("invalid_param", "slot " + std::to_string(slot) + " is a mixed filament; it has no preset to edit", "slot");
++    Tab *tab = tab_of(Preset::TYPE_FILAMENT);
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    if (tab->get_combo_box() && tab->get_combo_box()->get_filament_idx() == slot - 1 &&
++        pb->filaments.get_edited_preset().name == pb->filament_presets[slot - 1])
++        return;
++    if (pb->filaments.current_is_dirty())
++        throw AgentError("unsaved_changes", "the filament being edited has unsaved changes", "slot",
++                         "Save them with preset_save {\"kind\": \"filament\"} or drop them with settings_reset {\"tab\": \"filament\"} first.");
++    if (!combos[slot - 1]->switch_to_tab())
++        throw AgentError("failed", "couldn't open filament slot " + std::to_string(slot) + " for editing", "slot");
++}
++
++void check_unsaved(const AgentArgs &a, Preset::Type t)
++{
++    PresetCollection &c = collection(t);
++    if (!c.current_is_dirty()) return;
++    std::string how = agent_lower(a.str_or("unsaved", ""));
++    if (how.empty())
++        throw AgentError("unsaved_changes", std::string("the ") + kind_name(t) + " preset \"" + c.get_edited_preset().name + "\" has unsaved changes", "unsaved",
++                         "Pass \"unsaved\": \"discard\" or \"transfer\" (keep the changed values on the new preset), or save them first with preset_save.");
++    if (how == "discard") {
++        c.discard_current_changes();
++        Tab *tab = tab_of(t);
++        tab->reload_config();
++        tab->update_dirty();
++    } else if (how != "transfer")
++        throw AgentError("invalid_param", "`unsaved` must be discard or transfer", "unsaved");
++}
++
++// Run f with the app's "transfer changes when switching presets" preference on (the dialog's "Transfer").
++void with_transfer(bool transfer, const std::function<void()> &f)
++{
++    AppConfig  *cfg = wxGetApp().app_config;
++    std::string old = cfg->get("auto_transfer_when_switch_preset");
++    if (transfer) cfg->set("auto_transfer_when_switch_preset", "true");
++    try {
++        f();
++    } catch (...) {
++        if (transfer) cfg->set("auto_transfer_when_switch_preset", old);
++        throw;
++    }
++    if (transfer) cfg->set("auto_transfer_when_switch_preset", old);
++}
++
++// Pick an item of a sidebar preset combo, as a click on it does (Plater::priv::on_select_preset).
++void combo_select(PlaterPresetComboBox *combo, Preset::Type t, const std::string &name)
++{
++    PresetBundle *pb   = wxGetApp().preset_bundle;
++    int           best = -1;
++    for (unsigned int i = 0; i < combo->GetCount(); ++i) {
++        size_t marker = reinterpret_cast<size_t>(combo->GetClientData(i));
++        if (marker >= PresetComboBox::LABEL_ITEM_PHYSICAL_PRINTER && marker < PresetComboBox::LABEL_ITEM_MAX) continue;
++        std::string item = pb->get_preset_name_by_alias(t, Preset::remove_suffix_modified(into_u8(combo->GetString(i))));
++        if (item != name) continue;
++        if (marker == 0) { best = int(i); break; } // a plain preset row (not an AMS tray row)
++        if (best < 0) best = int(i);
++    }
++    if (best < 0)
++        throw AgentError("not_available", "\"" + name + "\" is not offered for the current printer", "name",
++                         "Pick a compatible preset: preset_list {\"kind\": \"filament\", \"compatible_only\": true}.");
++    combo->SetSelection(best);
++    wxCommandEvent evt(wxEVT_COMBOBOX, combo->GetId());
++    evt.SetEventObject(combo);
++    evt.SetInt(best);
++    evt.SetString(combo->GetString(best));
++    combo->GetEventHandler()->ProcessEvent(evt);
++}
++
++json selected_presets_json()
++{
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    json          f  = json::array();
++    for (auto &n : pb->filament_presets) f.push_back(n);
++    return json{{"printer", pb->printers.get_edited_preset().name},
++                {"process", pb->prints.get_edited_preset().name},
++                {"filaments", f},
++                {"printer_modified", pb->printers.current_is_dirty()},
++                {"process_modified", pb->prints.current_is_dirty()},
++                {"filament_modified", pb->filaments.current_is_dirty()}};
++}
++
++// ---- config values <-> JSON
++
++json scalar_json(ConfigOptionType elem_type, const std::string &s)
++{
++    if (s == "nil") return nullptr;
++    try {
++        switch (elem_type) {
++        case coFloat:
++        case coFloats: return std::stod(s);
++        case coInt:
++        case coInts: return std::stoll(s);
++        case coBool:
++        case coBools: return s == "1" || s == "true";
++        default: break;
++        }
++    } catch (...) {}
++    return s;
++}
++
++json option_json(const ConfigOption *opt)
++{
++    if (!opt) return nullptr;
++    ConfigOptionType t = opt->type();
++    if (opt->is_vector()) {
++        auto *v   = static_cast<const ConfigOptionVectorBase *>(opt);
++        json  arr = json::array();
++        for (const std::string &s : v->vserialize()) arr.push_back(scalar_json(t, s));
++        return arr;
++    }
++    return scalar_json(t, opt->serialize());
++}
++
++std::string value_string(const json &v)
++{
++    if (v.is_string()) return v.get<std::string>();
++    if (v.is_boolean()) return v.get<bool>() ? "1" : "0";
++    if (v.is_number_integer()) return std::to_string(v.get<long long>());
++    if (v.is_number()) {
++        std::ostringstream ss;
++        ss.precision(10);
++        ss << v.get<double>();
++        return ss.str();
++    }
++    if (v.is_array()) {
++        std::string s;
++        for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + value_string(v[i]);
++        return s;
++    }
++    if (v.is_null()) return "nil";
++    throw AgentError("invalid_param", "unsupported value " + v.dump());
++}
++
++// Parse `value` for `key` with the app's ConfigDef, the way a settings field would accept it.
++std::unique_ptr<ConfigOption> parse_value(const std::string &key, const json &value, const ConfigOption *current)
++{
++    const ConfigOptionDef *def = print_config_def.get(key);
++    if (!def) throw AgentError("invalid_param", "unknown setting " + key, key, "Read the keys with settings_get.");
++    std::string s = value_string(value);
++    // a scalar for a vector setting sets every element (e.g. both extruders)
++    if (current && current->is_vector() && !value.is_array()) {
++        size_t n = static_cast<const ConfigOptionVectorBase *>(current)->size();
++        std::string rep;
++        for (size_t i = 0; i < std::max<size_t>(1, n); ++i) rep += (i ? "," : "") + s;
++        s = rep;
++    }
++    DynamicPrintConfig tmp;
++    try {
++        ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::Disable);
++        tmp.set_deserialize(key, s, ctx);
++    } catch (const std::exception &e) {
++        std::string hint;
++        if (!def->enum_values.empty()) hint = "Allowed: " + boost::algorithm::join(def->enum_values, ", ");
++        throw AgentError("invalid_param", "invalid value for " + key + ": " + s + " (" + e.what() + ")", key, hint);
++    }
++    const ConfigOption *opt = tmp.option(key);
++    if (!opt) throw AgentError("invalid_param", "invalid value for " + key, key);
++    // range check as the field does
++    auto check = [&](double x) {
++        if (x < def->min || x > def->max) {
++            std::ostringstream ss;
++            ss << key << " must be between " << def->min << " and " << def->max;
++            throw AgentError("invalid_param", ss.str() + " (got " + std::to_string(x) + ")", key);
++        }
++    };
++    switch (opt->type()) {
++    case coFloat: case coPercent: check(opt->getFloat()); break;
++    case coInt: check(double(opt->getInt())); break;
++    case coFloats: case coPercents: case coInts:
++        for (std::string e : static_cast<const ConfigOptionVectorBase *>(opt)->vserialize()) {
++            if (e == "nil" || e.empty()) continue;
++            if (e.back() == '%') e.pop_back();
++            try { check(std::stod(e)); } catch (const AgentError &) { throw; } catch (...) {}
++        }
++        break;
++    default: break;
++    }
++    return std::unique_ptr<ConfigOption>(opt->clone());
++}
++
++// The value a settings field passes to Tab::on_value_change for this option.
++boost::any field_value(const ConfigOption *opt)
++{
++    std::string first;
++    if (opt->is_vector()) {
++        auto v = static_cast<const ConfigOptionVectorBase *>(opt)->vserialize();
++        first  = v.empty() ? std::string() : v.front();
++    }
++    auto num = [](std::string e) {
++        if (!e.empty() && e.back() == '%') e.pop_back();
++        try { return std::stod(e); } catch (...) { return 0.0; }
++    };
++    switch (opt->type()) {
++    case coBool: return opt->getBool();
++    case coBools: return (unsigned char) (first == "1" ? 1 : 0);
++    case coInt: return opt->getInt();
++    case coEnum: return opt->getInt();
++    case coInts: return int(num(first));
++    case coEnums: {
++        auto *e = dynamic_cast<const ConfigOptionEnumsGeneric *>(opt);
++        return (e && !e->values.empty()) ? e->values[0] : 0;
++    }
++    case coFloat: case coPercent: return opt->getFloat();
++    case coFloats: case coPercents: return num(first);
++    case coStrings: return first;
++    default: return opt->serialize();
++    }
++}
++
++std::string other_tab_of(const std::string &key)
++{
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    if (pb->prints.get_edited_preset().config.has(key)) return "process";
++    if (pb->filaments.get_edited_preset().config.has(key)) return "filament";
++    if (pb->printers.get_edited_preset().config.has(key)) return "printer";
++    return "";
++}
++
++Preset::Type tab_arg(const AgentArgs &a, const std::string &first_key = "")
++{
++    if (a.has("tab")) return preset_type(a.str("tab"), "tab");
++    if (!first_key.empty()) {
++        std::string t = other_tab_of(first_key);
++        if (!t.empty()) return preset_type(t);
++    }
++    return Preset::TYPE_PRINT;
++}
++
++json settings_values(Preset::Type t, const DynamicPrintConfig &cfg, const std::vector<std::string> &keys, const std::vector<std::string> &dirty)
++{
++    json vals = json::object();
++    if (keys.empty())
++        for (const std::string &k : cfg.keys()) vals[k] = option_json(cfg.option(k));
++    else
++        for (const std::string &k : keys) {
++            if (!cfg.has(k)) {
++                std::string other = other_tab_of(k);
++                throw AgentError("not_found", std::string("the ") + kind_name(t) + " settings have no " + k, "keys",
++                                 other.empty() ? "Unknown key." : "It is a " + other + " setting: pass \"tab\": \"" + other + "\".");
++            }
++            vals[k] = option_json(cfg.option(k));
++        }
++    return json{{"values", vals}, {"modified", dirty}};
++}
++
++} // namespace
++
++void register_agent_tools_presets(AgentServer &s)
++{
++    agent_add_tool(s, "preset_list", [](const AgentArgs &a) -> AgentReply {
++        Preset::Type      t     = preset_type(a.str("kind"));
++        PresetCollection &c     = collection(t);
++        bool              compat = a.boolean_or("compatible_only", true);
++        PresetBundle     *pb    = wxGetApp().preset_bundle;
++        json              arr   = json::array();
++        for (const Preset &p : c.get_presets()) {
++            if (p.is_default && !p.is_visible) continue;
++            if (compat && !p.is_compatible) continue;
++            if (!p.is_visible && !p.is_user()) continue;
++            if (boost::ends_with(p.name, " template")) continue;
++            json j = {{"name", p.name}, {"compatible", p.is_compatible},
++                      {"origin", p.is_system ? "system" : p.is_project_embedded ? "project" : p.is_default ? "default" : "user"}};
++            if (!p.alias.empty() && p.alias != p.name) j["alias"] = p.alias;
++            if (t == Preset::TYPE_FILAMENT) {
++                if (auto *ft = p.config.option<ConfigOptionStrings>("filament_type"); ft && !ft->values.empty()) j["type"] = ft->values[0];
++                if (auto *fv = p.config.option<ConfigOptionStrings>("filament_vendor"); fv && !fv->values.empty()) j["vendor"] = fv->values[0];
++                json slots = json::array();
++                for (size_t i = 0; i < pb->filament_presets.size(); ++i) if (pb->filament_presets[i] == p.name) slots.push_back(i + 1);
++                if (!slots.empty()) j["selected_slots"] = slots;
++            } else {
++                if (c.get_edited_preset().name == p.name) j["selected"] = true;
++            }
++            if (t == Preset::TYPE_PRINTER)
++                if (auto *pm = p.config.option<ConfigOptionString>("printer_model")) j["printer_model"] = pm->value;
++            arr.push_back(j);
++        }
++        return json{{"kind", kind_name(t)}, {"presets", arr}, {"selected", selected_presets_json()}};
++    });
++
++    agent_add_tool(s, "preset_select", [](const AgentArgs &a) -> AgentReply {
++        Plater           &p    = agent_plater();
++        Preset::Type      t    = preset_type(a.str("kind"));
++        std::string       name = resolve_preset_name(t, a.str("name"));
++        PresetBundle     *pb   = wxGetApp().preset_bundle;
++        bool              transfer = agent_lower(a.str_or("unsaved", "")) == "transfer";
++        if (t == Preset::TYPE_FILAMENT) {
++            int slot = slot_arg(a, true);
++            auto &combos = wxGetApp().sidebar().combos_filament();
++            if (slot > int(combos.size())) throw AgentError("invalid_param", "slot " + std::to_string(slot) + " is a mixed filament", "slot");
++            if (pb->filaments.get_edited_preset().name == pb->filament_presets[slot - 1]) check_unsaved(a, t);
++            with_transfer(transfer, [&]() { combo_select(combos[slot - 1], t, name); });
++            if (pb->filament_presets[slot - 1] != name)
++                throw AgentError("failed", "the filament of slot " + std::to_string(slot) + " is still " + pb->filament_presets[slot - 1], "name");
++        } else if (t == Preset::TYPE_PRINTER) {
++            check_unsaved(a, t);
++            if (pb->printers.get_edited_preset().name != name) {
++                // As choosing a printer in the sidebar (Plater::priv::on_select_preset).
++                pb->physical_printers.unselect_printer();
++                std::string old = pb->printers.get_edited_preset().name;
++                with_transfer(transfer, [&]() {
++                    p.update_objects_position_when_select_preset([&]() {
++                        tab_of(t)->select_preset(name);
++                        p.on_config_change(pb->full_config());
++                    });
++                });
++                if (old != pb->printers.get_edited_preset().name && wxGetApp().app_config->get("auto_calculate_flush") == "all")
++                    wxGetApp().sidebar().auto_calc_flushing_volumes(-1);
++                for (auto *plate : p.get_partplate_list().get_plate_list()) plate->update_slice_result_valid_state(false);
++                wxGetApp().sidebar().update_printer_thumbnail();
++            }
++            if (pb->printers.get_edited_preset().name != name)
++                throw AgentError("failed", "the printer is still " + pb->printers.get_edited_preset().name, "name");
++        } else {
++            check_unsaved(a, t);
++            with_transfer(transfer, [&]() {
++                tab_of(t)->select_preset(name);
++                p.on_config_change(pb->full_config());
++            });
++            if (pb->prints.get_edited_preset().name != name)
++                throw AgentError("failed", "the process is still " + pb->prints.get_edited_preset().name, "name");
++            for (auto *plate : p.get_partplate_list().get_plate_list()) plate->update_slice_result_valid_state(false);
++        }
++        return selected_presets_json();
++    });
++
++    agent_add_tool(s, "preset_save", [](const AgentArgs &a) -> AgentReply {
++        Preset::Type t = preset_type(a.str("kind"));
++        if (t == Preset::TYPE_FILAMENT && a.has("slot")) edit_filament_slot(slot_arg(a, true));
++        PresetCollection &c    = collection(t);
++        std::string       name = a.str_or("name", "");
++        const Preset     &edited = c.get_edited_preset();
++        if (name.empty()) {
++            if (edited.is_system || edited.is_default)
++                throw AgentError("invalid_param", "\"" + edited.name + "\" is a system preset: give a new `name`", "name");
++            name = edited.name;
++        }
++        if (const Preset *ex = c.find_preset(name, false); ex && (ex->is_system || ex->is_default))
++            throw AgentError("invalid_param", "\"" + name + "\" is a system preset and can't be overwritten", "name", "Choose another name.");
++        // Save dialog, filled in for the agent (Tab::save_preset from_input).
++        tab_of(t)->save_preset("", false, false, true, name);
++        const Preset *saved = c.find_preset(name, false);
++        if (!saved) throw AgentError("failed", "the preset was not saved", "name", "The name may be invalid or taken.");
++        return json{{"name", name}, {"selected", selected_presets_json()}};
++    });
++
++    // ---------------- filament slots
++    agent_add_tool(s, "filament_list", [](const AgentArgs &) -> AgentReply { return json{{"slots", agent_filaments_json()}}; });
++
++    agent_add_tool(s, "filament_add", [](const AgentArgs &a) -> AgentReply {
++        PresetBundle *pb     = wxGetApp().preset_bundle;
++        Sidebar      &sb     = wxGetApp().sidebar();
++        size_t        before = sb.combos_filament().size();
++        std::string   preset = a.has("preset") ? resolve_preset_name(Preset::TYPE_FILAMENT, a.str("preset")) : std::string();
++        wxColour      col    = a.has("color") ? wxColour(from_u8(a.str("color"))) : Plater::get_next_color_for_filament();
++        if (!col.IsOk()) throw AgentError("invalid_param", "`color` must be like #RRGGBB", "color");
++        // the "+" button of the filament list (Sidebar::add_filament), with the given color / preset
++        sb.add_custom_filament(col, preset);
++        if (sb.combos_filament().size() <= before)
++            throw AgentError("invalid_state", "no more filaments can be added");
++        sb.scroll_filament_area_to_bottom();
++        (void) pb;
++        return json{{"slot", sb.combos_filament().size()}, {"slots", agent_filaments_json()}};
++    });
++
++    agent_add_tool(s, "filament_set", [](const AgentArgs &a) -> AgentReply {
++        int   slot   = slot_arg(a, true);
++        auto &combos = wxGetApp().sidebar().combos_filament();
++        if (slot > int(combos.size())) throw AgentError("invalid_param", "slot " + std::to_string(slot) + " is a mixed filament", "slot");
++        if (!a.has("preset") && !a.has("color")) throw AgentError("invalid_param", "pass `preset` and/or `color`");
++        PresetBundle *pb = wxGetApp().preset_bundle;
++        if (a.has("preset")) {
++            std::string name = resolve_preset_name(Preset::TYPE_FILAMENT, a.str("preset"));
++            if (pb->filaments.get_edited_preset().name == pb->filament_presets[slot - 1]) check_unsaved(a, Preset::TYPE_FILAMENT);
++            combo_select(combos[slot - 1], Preset::TYPE_FILAMENT, name);
++        }
++        if (a.has("color")) {
++            wxColour col(from_u8(a.str("color")));
++            if (!col.IsOk()) throw AgentError("invalid_param", "`color` must be like #RRGGBB", "color");
++            // the slot's color picker
++            combos[slot - 1]->sync_colour_config({into_u8(col.GetAsString(wxC2S_HTML_SYNTAX))}, false);
++            wxCommandEvent *evt = new wxCommandEvent(EVT_FILAMENT_COLOR_CHANGED);
++            evt->SetInt(slot - 1);
++            wxQueueEvent(wxGetApp().plater(), evt);
++        }
++        return json{{"slots", agent_filaments_json()}};
++    });
++
++    agent_add_tool(s, "filament_remove", [](const AgentArgs &a) -> AgentReply {
++        int   slot = slot_arg(a, true);
++        Sidebar &sb = wxGetApp().sidebar();
++        if (wxGetApp().preset_bundle->filament_presets.size() <= 1) throw AgentError("invalid_state", "the last filament can't be removed");
++        if (sb.is_filament_referenced(size_t(slot - 1)))
++            a.require_confirm("Objects use filament " + std::to_string(slot) + "; they will switch to filament 1.");
++        sb.delete_filament(size_t(slot - 1), -1, false);
++        return json{{"slots", agent_filaments_json()}};
++    });
++
++    // ---------------- settings of the edited presets
++    agent_add_tool(s, "settings_get", [](const AgentArgs &a) -> AgentReply {
++        std::vector<std::string> keys;
++        const json &jk = a.get("keys");
++        if (jk.is_string()) keys.push_back(jk.get<std::string>());
++        else if (jk.is_array()) for (auto &k : jk) if (k.is_string()) keys.push_back(k.get<std::string>());
++        Preset::Type      t  = tab_arg(a, keys.empty() ? "" : keys.front());
++        PresetCollection &c  = collection(t);
++        PresetBundle     *pb = wxGetApp().preset_bundle;
++        const DynamicPrintConfig *cfg = &c.get_edited_preset().config;
++        std::vector<std::string>  dirty = c.current_dirty_options();
++        std::string preset_name = c.get_edited_preset().name;
++        if (t == Preset::TYPE_FILAMENT && a.has("slot")) {
++            int slot = slot_arg(a, true);
++            const std::string &slot_preset = pb->filament_presets[slot - 1];
++            if (slot_preset != c.get_edited_preset().name) {
++                const Preset *p = c.find_preset(slot_preset, false);
++                if (!p) throw AgentError("not_found", "slot " + std::to_string(slot) + " has no preset");
++                cfg = &p->config;
++                dirty.clear();
++                preset_name = slot_preset;
++            }
++        }
++        json res = settings_values(t, *cfg, keys, dirty);
++        if (a.boolean_or("modified_only", false) && keys.empty()) {
++            json v = json::object();
++            for (auto &k : dirty) if (res["values"].contains(k)) v[k] = res["values"][k];
++            res["values"] = v;
++        }
++        res["tab"]    = kind_name(t);
++        res["preset"] = preset_name;
++        return res;
++    });
++
++    agent_add_tool(s, "settings_set", [](const AgentArgs &a) -> AgentReply {
++        const json &vals = a.get("values");
++        if (!vals.is_object() || vals.empty()) throw AgentError("invalid_param", "`values` must be {key: value, ...}", "values");
++        Preset::Type t = tab_arg(a, vals.begin().key());
++        if (t == Preset::TYPE_FILAMENT && a.has("slot")) edit_filament_slot(slot_arg(a, true));
++        Tab                *tab = tab_of(t);
++        DynamicPrintConfig *cfg = tab->get_config();
++        // parse everything first: nothing changes if one value is bad
++        std::vector<std::pair<std::string, std::unique_ptr<ConfigOption>>> parsed;
++        for (auto it = vals.begin(); it != vals.end(); ++it) {
++            const std::string &key = it.key();
++            if (!cfg->has(key)) {
++                std::string other = other_tab_of(key);
++                throw AgentError("not_found", std::string("the ") + kind_name(t) + " settings have no " + key, key,
++                                 other.empty() ? "Unknown key; read the keys with settings_get." : "It is a " + other + " setting: pass \"tab\": \"" + other + "\".");
++            }
++            parsed.emplace_back(key, parse_value(key, it.value(), cfg->option(key)));
++        }
++        json set = json::object();
++        for (auto &kv : parsed) {
++            if (cfg->option(kv.first) && *cfg->option(kv.first) == *kv.second) {
++                set[kv.first] = option_json(cfg->option(kv.first));
++                continue;
++            }
++            boost::any v = field_value(kv.second.get());
++            cfg->set_key_value(kv.first, kv.second->clone());
++            // what a settings field does after an edit (Page::new_optgroup m_on_change)
++            tab->update_dirty();
++            tab->on_value_change(kv.first, v);
++            set[kv.first] = option_json(cfg->option(kv.first));
++        }
++        tab->reload_config();
++        tab->update_dirty();
++        for (auto *plate : agent_plater().get_partplate_list().get_plate_list()) (void) plate;
++        return json{{"tab", kind_name(t)}, {"preset", collection(t).get_edited_preset().name}, {"values", set},
++                    {"modified", collection(t).current_dirty_options()}};
++    });
++
++    agent_add_tool(s, "settings_reset", [](const AgentArgs &a) -> AgentReply {
++        std::vector<std::string> keys;
++        const json &jk = a.get("keys");
++        if (jk.is_string()) keys.push_back(jk.get<std::string>());
++        else if (jk.is_array()) for (auto &k : jk) if (k.is_string()) keys.push_back(k.get<std::string>());
++        Preset::Type t = tab_arg(a, keys.empty() ? "" : keys.front());
++        if (t == Preset::TYPE_FILAMENT && a.has("slot")) edit_filament_slot(slot_arg(a, true));
++        Tab               *tab = tab_of(t);
++        PresetCollection  &c   = collection(t);
++        DynamicPrintConfig *cfg = tab->get_config();
++        const DynamicPrintConfig &saved = c.get_selected_preset().config;
++        if (keys.empty()) keys = c.current_dirty_options();
++        json reset = json::array();
++        for (auto &k : keys) {
++            if (!cfg->has(k) || !saved.has(k)) throw AgentError("not_found", std::string("the ") + kind_name(t) + " settings have no " + k, "keys");
++            if (*cfg->option(k) == *saved.option(k)) continue;
++            cfg->set_key_value(k, saved.option(k)->clone());
++            tab->update_dirty();
++            tab->on_value_change(k, field_value(cfg->option(k)));
++            reset.push_back(k);
++        }
++        tab->reload_config();
++        tab->update_dirty();
++        return json{{"ok", true}, {"reset", reset}, {"modified", c.current_dirty_options()}};
++    });
++
++    // ---------------- per-object settings (object list "Add settings")
++    agent_add_tool(s, "object_settings_set", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        const json  &vals = a.get("values");
++        if (!vals.is_object() || vals.empty()) throw AgentError("invalid_param", "`values` must be {key: value, ...}", "values");
++        ModelObject *mo = p.model().objects[id];
++        const DynamicPrintConfig &global = wxGetApp().preset_bundle->prints.get_edited_preset().config;
++        std::vector<std::pair<std::string, std::unique_ptr<ConfigOption>>> parsed;
++        for (auto it = vals.begin(); it != vals.end(); ++it) {
++            const std::string &key = it.key();
++            // object settings are process settings (plus the object's filament)
++            if (!global.has(key) && key != "extruder")
++                throw AgentError("invalid_param", key + " can't be set per object", key, "Per-object settings are process settings.");
++            const ConfigOption *cur = mo->config.has(key) ? mo->config.option(key) : global.option(key);
++            parsed.emplace_back(key, parse_value(key, it.value(), cur));
++        }
++        Plater::TakeSnapshot snapshot(&p, "Change Option " + vals.begin().key());
++        for (auto &kv : parsed) mo->config.set_key_value(kv.first, kv.second->clone());
++        mo->config.touch();
++        wxGetApp().obj_list()->object_config_options_changed({mo, nullptr});
++        wxGetApp().obj_list()->changed_object(int(id));
++        wxGetApp().params_panel()->notify_object_config_changed();
++        json ov = json::object();
++        for (const std::string &k : mo->config.keys()) ov[k] = option_json(mo->config.option(k));
++        return json{{"id", id}, {"overrides", ov}};
++    });
++
++    agent_add_tool(s, "object_settings_reset", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        std::vector<std::string> keys;
++        const json &jk = a.get("keys");
++        if (jk.is_string()) keys.push_back(jk.get<std::string>());
++        else if (jk.is_array()) for (auto &k : jk) if (k.is_string()) keys.push_back(k.get<std::string>());
++        if (keys.empty())
++            for (const std::string &k : mo->config.keys()) if (k != "extruder") keys.push_back(k);
++        Plater::TakeSnapshot snapshot(&p, "Delete Settings");
++        for (auto &k : keys) mo->config.erase(k);
++        mo->config.touch();
++        wxGetApp().obj_list()->object_config_options_changed({mo, nullptr});
++        wxGetApp().obj_list()->changed_object(int(id));
++        wxGetApp().params_panel()->notify_object_config_changed();
++        json ov = json::object();
++        for (const std::string &k : mo->config.keys()) ov[k] = option_json(mo->config.option(k));
++        return json{{"id", id}, {"overrides", ov}};
++    });
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsProject.cpp b/src/slic3r/GUI/AgentToolsProject.cpp
+index dd33d39..1b7914d 100644
+--- a/src/slic3r/GUI/AgentToolsProject.cpp
++++ b/src/slic3r/GUI/AgentToolsProject.cpp
+@@ -1,11 +1,199 @@
+-// Agent tools: project (see AgentServer.hpp for the protocol).
++// Agent tools: project / prepare / preview (see AgentServer.hpp for the protocol and
++// docs/AGENT_TOOLS.md for the contract). The tools live in AgentToolsPrepare.cpp,
++// AgentToolsPresets.cpp and AgentToolsSlice.cpp; this file holds the UI hooks they rely on:
++//  - agent_intercept_modal(): called by DPIDialog::ShowModal / RichMessageDialog::ShowModal. While an
++//    agent tool runs, a modal dialog is answered without being shown, and the agent is told about it.
++//  - agent_take_file_path(): called where Plater would show a save dialog (export STL / 3MF / G-code).
+ #include "AgentServer.hpp"
++#include "AgentToolsCommon.hpp"
++#include "GUI.hpp"
++#include "GUI_Utils.hpp"
++
++#include <atomic>
++#include <mutex>
++
++#include <wx/button.h>
++#include <wx/dialog.h>
++#include <wx/html/htmlwin.h>
++#include <wx/stattext.h>
++#include <wx/textctrl.h>
++#include <wx/toplevel.h>
++#include <wx/window.h>
++
++#include <boost/log/trivial.hpp>
+ 
+ namespace Slic3r { namespace GUI {
+ 
++namespace {
++
++std::atomic<int>               g_modal_scopes{0};
++std::mutex                     g_modal_mutex;
++std::vector<AgentDialogRecord> g_modal_records;
++std::vector<int>               g_modal_preferred; // stack of preferred answers of live scopes
++
++std::mutex g_file_mutex;
++bool       g_file_pending = false;
++wxString   g_file_path;
++
++void collect_texts(wxWindow *w, std::string &out, int depth = 0)
++{
++    if (!w || depth > 12) return;
++    std::string piece;
++    if (auto *html = dynamic_cast<wxHtmlWindow *>(w))
++        piece = into_u8(html->ToText());
++    else if (auto *st = dynamic_cast<wxStaticText *>(w))
++        piece = into_u8(st->GetLabel());
++    else if (auto *tc = dynamic_cast<wxTextCtrl *>(w))
++        piece = into_u8(tc->GetValue());
++    if (!piece.empty()) {
++        if (!out.empty()) out += "\n";
++        out += piece;
++    }
++    for (wxWindow *child : w->GetChildren())
++        collect_texts(child, out, depth + 1);
++}
++
++bool has_id(wxWindow *w, int id, int depth = 0)
++{
++    if (!w || depth > 12) return false;
++    for (wxWindow *child : w->GetChildren()) {
++        if (child->GetId() == id && !dynamic_cast<wxDialog *>(child)) return true;
++        if (has_id(child, id, depth + 1)) return true;
++    }
++    return false;
++}
++
++std::string answer_name(int id)
++{
++    switch (id) {
++    case wxID_YES: return "yes";
++    case wxID_NO: return "no";
++    case wxID_OK: return "ok";
++    case wxID_CANCEL: return "cancel";
++    case wxID_APPLY: return "apply";
++    default: return std::to_string(id);
++    }
++}
++
++} // namespace
++
++bool agent_intercept_modal(wxWindow *dialog, int &result)
++{
++    if (g_modal_scopes.load() <= 0 || !dialog || !wxIsMainThread())
++        return false;
++    int preferred = 0;
++    {
++        std::lock_guard<std::mutex> lk(g_modal_mutex);
++        if (!g_modal_preferred.empty()) preferred = g_modal_preferred.back();
++    }
++    int answer = 0;
++    if (preferred != 0 && has_id(dialog, preferred))
++        answer = preferred;
++    else if (has_id(dialog, wxID_NO))
++        answer = wxID_NO;
++    else if (has_id(dialog, wxID_CANCEL))
++        answer = wxID_CANCEL;
++    else if (has_id(dialog, wxID_OK))
++        answer = wxID_OK;
++    else if (has_id(dialog, wxID_YES))
++        answer = wxID_YES;
++    else
++        answer = wxID_CANCEL;
++
++    AgentDialogRecord rec;
++    if (auto *tlw = dynamic_cast<wxTopLevelWindow *>(dialog)) rec.title = into_u8(tlw->GetTitle());
++    collect_texts(dialog, rec.text);
++    rec.answer = answer_name(answer);
++    BOOST_LOG_TRIVIAL(info) << "agent: answered dialog \"" << rec.title << "\" with " << rec.answer;
++    {
++        std::lock_guard<std::mutex> lk(g_modal_mutex);
++        g_modal_records.push_back(rec);
++    }
++    result = answer;
++    return true;
++}
++
++bool agent_take_file_path(wxString &path)
++{
++    std::lock_guard<std::mutex> lk(g_file_mutex);
++    if (!g_file_pending) return false;
++    path           = g_file_path;
++    g_file_pending = false;
++    g_file_path.clear();
++    return true;
++}
++
++void agent_set_file_path(const wxString &path)
++{
++    std::lock_guard<std::mutex> lk(g_file_mutex);
++    g_file_pending = true;
++    g_file_path    = path;
++}
++
++void agent_clear_file_path()
++{
++    std::lock_guard<std::mutex> lk(g_file_mutex);
++    g_file_pending = false;
++    g_file_path.clear();
++}
++
++AgentModalScope::AgentModalScope(int preferred) : m_preferred(preferred)
++{
++    std::lock_guard<std::mutex> lk(g_modal_mutex);
++    m_first = g_modal_records.size();
++    g_modal_preferred.push_back(preferred);
++    ++g_modal_scopes;
++}
++
++AgentModalScope::~AgentModalScope()
++{
++    std::lock_guard<std::mutex> lk(g_modal_mutex);
++    --g_modal_scopes;
++    if (!g_modal_preferred.empty()) g_modal_preferred.pop_back();
++    if (g_modal_scopes.load() == 0) g_modal_records.clear();
++}
++
++std::vector<AgentDialogRecord> AgentModalScope::dialogs() const
++{
++    std::lock_guard<std::mutex> lk(g_modal_mutex);
++    if (m_first >= g_modal_records.size()) return {};
++    return std::vector<AgentDialogRecord>(g_modal_records.begin() + m_first, g_modal_records.end());
++}
++
++json agent_dialogs_json(const std::vector<AgentDialogRecord> &records)
++{
++    json arr = json::array();
++    for (const auto &r : records) arr.push_back({{"title", r.title}, {"text", r.text}, {"answer", r.answer}});
++    return arr;
++}
++
++void agent_add_tool(AgentServer &s, const std::string &name, AgentHandler handler, AgentThread thread)
++{
++    s.add(name, [handler](const AgentArgs &a) -> AgentReply {
++        AgentModalScope scope;
++        AgentReply      reply;
++        try {
++            reply = handler(a);
++        } catch (AgentError &e) {
++            auto d = scope.dialogs();
++            if (!d.empty()) {
++                std::string extra;
++                for (auto &r : d) extra += " [dialog \"" + r.title + "\": " + r.text + " -> " + r.answer + "]";
++                e.message += extra;
++            }
++            throw;
++        }
++        auto d = scope.dialogs();
++        if (!d.empty() && reply.value.is_object()) reply.value["dialogs"] = agent_dialogs_json(d);
++        return reply;
++    }, thread);
++}
++
+ void register_agent_tools_project(AgentServer &s)
+ {
+-    (void) s;
++    register_agent_tools_prepare(s);
++    register_agent_tools_presets(s);
++    register_agent_tools_slice(s);
+ }
+ 
+ }} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsSlice.cpp b/src/slic3r/GUI/AgentToolsSlice.cpp
+new file mode 100644
+index 0000000..25c1f48
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsSlice.cpp
+@@ -0,0 +1,315 @@
++// Agent tools: slicing (as the Slice button), sliced results, G-code / sliced 3MF export, renders.
++#include "AgentToolsCommon.hpp"
++
++#include <boost/algorithm/string.hpp>
++#include <boost/filesystem.hpp>
++
++#include "GUI.hpp"
++#include "GUI_App.hpp"
++#include "GLCanvas3D.hpp"
++#include "GLToolbar.hpp"
++#include "MainFrame.hpp"
++#include "Notebook.hpp"
++#include "Plater.hpp"
++#include "PartPlate.hpp"
++#include "Camera.hpp"
++#include "BackgroundSlicingProcess.hpp"
++#include "libslic3r/Model.hpp"
++#include "libslic3r/Print.hpp"
++#include "libslic3r/PresetBundle.hpp"
++#include "libslic3r/GCode/GCodeProcessor.hpp"
++#include "libslic3r/GCode/ThumbnailData.hpp"
++#include "libslic3r/miniz_extension.hpp"
++
++namespace Slic3r { namespace GUI {
++
++namespace fs = boost::filesystem;
++
++namespace {
++
++double round_to(double x, int digits)
++{
++    double m = std::pow(10.0, digits);
++    return std::round(x * m) / m;
++}
++
++// What the preview legend shows for a sliced plate (GCodeRenderer "Total Estimation" / SliceInfo).
++json plate_result_json(int idx)
++{
++    Plater        &p     = agent_plater();
++    PartPlate     *plate = p.get_partplate_list().get_plate(idx);
++    json           j;
++    j["plate"]  = idx;
++    j["name"]   = plate->get_plate_name();
++    j["sliced"] = plate->is_slice_result_valid();
++    GCodeProcessorResult *res = plate->get_slice_result();
++    if (!plate->is_slice_result_valid() || !res) return j;
++
++    const auto &ps   = res->print_statistics;
++    const auto &mode = ps.modes[size_t(PrintEstimatedStatistics::ETimeMode::Normal)];
++    double timelapse = 0;
++    if (auto it = res->skippable_part_time.find(SkipType::stTimelapse); it != res->skippable_part_time.end()) timelapse = it->second;
++    j["print_time_s"] = {{"model", round_to(mode.time - mode.prepare_time - timelapse, 1)},
++                         {"prepare", round_to(mode.prepare_time, 1)},
++                         {"timelapse", round_to(timelapse, 1)},
++                         {"total", round_to(mode.time, 1)}};
++    j["layers"] = mode.layers_times.size();
++
++    const DynamicPrintConfig full = wxGetApp().preset_bundle->full_config();
++    const auto *costs = full.option<ConfigOptionFloats>("filament_cost");
++    json        fils  = json::array();
++    double      tot_m = 0, tot_g = 0, tot_cost = 0;
++    for (auto &kv : ps.total_volumes_per_extruder) {
++        size_t id     = kv.first;
++        double volume = kv.second;
++        double dia    = id < res->filament_diameters.size() ? res->filament_diameters[id] : 1.75;
++        double dens   = id < res->filament_densities.size() ? res->filament_densities[id] : 1.24;
++        double area   = M_PI * 0.25 * dia * dia;
++        double m      = area > 0 ? 0.001 * volume / area : 0;
++        double g      = 0.001 * volume * dens;
++        double cost   = (costs && id < costs->values.size()) ? g / 1000.0 * costs->values[id] : 0;
++        double model_g = 0;
++        if (auto it = ps.model_volumes_per_extruder.find(id); it != ps.model_volumes_per_extruder.end()) model_g += 0.001 * it->second * dens;
++        double support_g = 0;
++        if (auto it = ps.support_volumes_per_extruder.find(id); it != ps.support_volumes_per_extruder.end()) support_g = 0.001 * it->second * dens;
++        double flush_g = 0;
++        if (auto it = ps.flush_per_filament.find(id); it != ps.flush_per_filament.end()) flush_g = 0.001 * it->second * dens;
++        double tower_g = 0;
++        if (auto it = ps.wipe_tower_volumes_per_extruder.find(id); it != ps.wipe_tower_volumes_per_extruder.end()) tower_g = 0.001 * it->second * dens;
++        fils.push_back({{"slot", id + 1}, {"length_m", round_to(m, 2)}, {"weight_g", round_to(g, 2)}, {"cost", round_to(cost, 2)},
++                        {"model_g", round_to(model_g, 2)}, {"support_g", round_to(support_g, 2)}, {"flush_g", round_to(flush_g, 2)},
++                        {"tower_g", round_to(tower_g, 2)}});
++        tot_m += m; tot_g += g; tot_cost += cost;
++    }
++    j["filament"] = fils;
++    j["total"]    = {{"length_m", round_to(tot_m, 2)}, {"weight_g", round_to(tot_g, 2)}, {"cost", round_to(tot_cost, 2)},
++                     {"filament_changes", ps.total_filament_changes}};
++    json warnings = json::array(), errors = json::array();
++    for (auto &w : res->warnings) {
++        GCodeProcessorResult::SliceWarning ww = w;
++        std::string msg = into_u8(Plater::get_slice_warning_string(ww));
++        bool dup = false;
++        for (auto &x : warnings) if (x["message"] == msg) dup = true;
++        if (!dup) warnings.push_back({{"code", w.error_code}, {"message", msg}, {"level", w.level}});
++    }
++    if (res->toolpath_outside) errors.push_back({{"code", "toolpath_outside"}, {"message", "Some toolpaths are outside the printable area."}});
++    if (res->conflict_result.has_value())
++        warnings.push_back({{"code", "conflict"}, {"message", "Toolpaths of objects " + res->conflict_result->_objName1 + " and " + res->conflict_result->_objName2 + " conflict."}});
++    j["warnings"]        = warnings;
++    j["errors"]          = errors;
++    j["ready_for_print"] = plate->is_slice_result_ready_for_print();
++    return j;
++}
++
++void split_notifications(json &target)
++{
++    json notes = agent_notifications_json(true);
++    for (auto &n : notes) {
++        std::string lvl = n.value("level", "");
++        std::string text = n.value("text", "");
++        json        o    = {{"code", "notification"}, {"message", text}};
++        json       &dst  = lvl == "error" ? target["errors"] : target["warnings"];
++        if (!dst.is_array()) dst = json::array();
++        bool dup = false;
++        for (auto &x : target["warnings"]) if (x.value("message", "") == text) dup = true;
++        for (auto &x : target["errors"]) if (x.value("message", "") == text) dup = true;
++        if (!dup) dst.push_back(o);
++    }
++}
++
++std::vector<int> plates_arg(const AgentArgs &a, bool &all)
++{
++    Plater        &p  = agent_plater();
++    PartPlateList &pl = p.get_partplate_list();
++    all               = false;
++    std::vector<int> out;
++    if (a.has("plate") && a.get("plate").is_string() && agent_lower(a.str("plate")) == "all") {
++        all = true;
++        for (int i = 0; i < pl.get_plate_count(); ++i) out.push_back(i);
++    } else
++        out.push_back(agent_plate_index(a));
++    return out;
++}
++
++bool png_from_thumbnail(const ThumbnailData &data, std::string &png)
++{
++    size_t size = 0;
++    void  *buf  = tdefl_write_image_to_png_file_in_memory_ex((const void *) data.pixels.data(), data.width, data.height, 4, &size, MZ_DEFAULT_LEVEL, 1);
++    if (!buf) return false;
++    png.assign((const char *) buf, size);
++    mz_free(buf);
++    return true;
++}
++
++} // namespace
++
++void register_agent_tools_slice(AgentServer &s)
++{
++    // As the Slice button (MainFrame m_slice_btn), then wait for the background process.
++    agent_add_tool(s, "slice", [](const AgentArgs &a) -> AgentReply {
++        bool             all = false;
++        std::vector<int> plates;
++        double           timeout = a.num_or("timeout_s", 600);
++        bool             wait    = a.boolean_or("wait", true);
++        agent_gui([&]() {
++            Plater &p = agent_plater();
++            plates    = plates_arg(a, all);
++            if (p.model().objects.empty()) throw AgentError("invalid_state", "there are no objects to slice", "", "Import a model first (project_import).");
++            if (p.is_any_job_running()) throw AgentError("busy", "an arrange / orient job is running", "", "Wait and try again.");
++            if (p.is_background_process_slicing()) throw AgentError("busy", "slicing is already running", "", "Wait for it with slice_result.");
++            if (!all && plates[0] != p.get_partplate_list().get_curr_plate_index()) p.select_plate(plates[0]);
++            if (!all && !p.get_partplate_list().get_curr_plate()->has_printable_instances())
++                throw AgentError("invalid_state", "plate " + std::to_string(plates[0]) + " has no printable objects", "plate");
++            if (!wxGetApp().check_slice_version_policy()) throw AgentError("blocked", "this app version is not allowed to slice");
++            if (p.is_background_process_update_scheduled()) p.update(false, true);
++            p.reset_check_status();
++            if (!p.check_ams_status(all)) throw AgentError("failed", "the filament / AMS check before slicing failed");
++            p.set_slice_from_slice_btn(true);
++            p.exit_gizmo();
++            p.update(true, true);
++            bool model_fits = false, validate_error = false;
++            p.validate_current_plate(model_fits, validate_error);
++            if (!model_fits || validate_error) {
++                json errs = agent_notifications_json(true);
++                std::string msg = !model_fits ? "an object is outside the plate or can't be printed with its filament" : "the plate can't be sliced";
++                for (auto &e : errs) msg += "; " + e.value("text", "");
++                throw AgentError("invalid_state", msg, "plate", "Move objects inside the plate (arrange) or fix the settings named above.");
++            }
++            SimpleEvent evt(all ? EVT_GLTOOLBAR_SLICE_ALL : EVT_GLTOOLBAR_SLICE_PLATE);
++            p.GetEventHandler()->ProcessEvent(evt);
++            if (wxGetApp().mainframe->m_tabpanel) wxGetApp().mainframe->m_tabpanel->SetSelection(MainFrame::tpPreview);
++        });
++        if (!wait) return json{{"started", true}, {"plates", plates}};
++        bool done = agent_wait_until([]() { return !agent_plater().is_background_process_slicing(); }, timeout, 250);
++        json res;
++        agent_gui([&]() {
++            json arr = json::array();
++            for (int i : plates) {
++                json r = plate_result_json(i);
++                split_notifications(r);
++                arr.push_back(r);
++            }
++            res = {{"finished", done}, {"plates", arr}};
++            if (!all && !arr.empty()) {
++                // single plate: also flatten its result into the reply
++                for (auto it = arr[0].begin(); it != arr[0].end(); ++it) res[it.key()] = it.value();
++            }
++        });
++        if (!done) throw AgentError("timeout", "slicing is still running", "timeout_s", "Check later with slice_result.");
++        return res;
++    }, AgentThread::Worker);
++
++    agent_add_tool(s, "slice_result", [](const AgentArgs &a) -> AgentReply {
++        Plater          &p   = agent_plater();
++        bool             all = false;
++        std::vector<int> plates = plates_arg(a, all);
++        json arr = json::array();
++        for (int i : plates) {
++            json r = plate_result_json(i);
++            if (i == p.get_partplate_list().get_curr_plate_index()) split_notifications(r);
++            arr.push_back(r);
++        }
++        json res = {{"slicing", p.is_background_process_slicing()}, {"plates", arr}};
++        if (!all && !arr.empty())
++            for (auto it = arr[0].begin(); it != arr[0].end(); ++it) res[it.key()] = it.value();
++        return res;
++    });
++
++    // File > Export > Export G-code (current plate)
++    agent_add_tool(s, "export_gcode", [](const AgentArgs &a) -> AgentReply {
++        std::string path = a.str("path");
++        if (!boost::iends_with(path, ".gcode")) path += ".gcode";
++        double timeout = a.num_or("timeout_s", 120);
++        agent_gui([&]() {
++            Plater &p     = agent_plater();
++            int     plate = agent_plate_index(a);
++            fs::path dir  = fs::path(path).parent_path();
++            if (!dir.empty() && !fs::exists(dir)) throw AgentError("not_found", "the folder " + dir.string() + " does not exist", "path");
++            if (fs::exists(fs::path(path)) && !a.boolean_or("overwrite", false))
++                throw AgentError("exists", path + " already exists", "path", "Pass \"overwrite\": true to replace it.");
++            if (plate != p.get_partplate_list().get_curr_plate_index()) p.select_plate(plate);
++            if (!p.get_partplate_list().get_plate(plate)->is_slice_result_valid())
++                throw AgentError("not_sliced", "plate " + std::to_string(plate) + " is not sliced", "plate", "Run slice first.");
++            if (p.is_background_process_slicing()) throw AgentError("busy", "slicing is running", "", "Wait for it to finish.");
++            boost::system::error_code ec;
++            fs::remove(fs::path(path), ec);
++            agent_set_file_path(from_u8(path));
++            p.export_gcode(false);
++            agent_clear_file_path();
++        });
++        bool ok = agent_wait_until([&]() {
++            Plater &p = agent_plater();
++            return !p.background_process().is_export_scheduled() && fs::exists(fs::path(path));
++        }, timeout, 200);
++        if (!ok) throw AgentError("failed", "the G-code was not written", "path");
++        return json{{"path", path}, {"bytes", (uint64_t) fs::file_size(fs::path(path))}};
++    }, AgentThread::Worker);
++
++    // File > Export > Export plate sliced file / Export all sliced file (what Print sends)
++    agent_add_tool(s, "export_sliced_3mf", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p    = agent_plater();
++        std::string path = a.str("path");
++        if (!boost::iends_with(path, ".gcode.3mf")) {
++            if (boost::iends_with(path, ".3mf")) path = path.substr(0, path.size() - 4);
++            path += ".gcode.3mf";
++        }
++        fs::path dir = fs::path(path).parent_path();
++        if (!dir.empty() && !fs::exists(dir)) throw AgentError("not_found", "the folder " + dir.string() + " does not exist", "path");
++        if (fs::exists(fs::path(path)) && !a.boolean_or("overwrite", false))
++            throw AgentError("exists", path + " already exists", "path", "Pass \"overwrite\": true to replace it.");
++        bool all = a.has("plate") && a.get("plate").is_string() && agent_lower(a.str("plate")) == "all";
++        PartPlateList &pl = p.get_partplate_list();
++        if (all) {
++            if (!pl.is_all_slice_results_valid()) throw AgentError("not_sliced", "not every plate is sliced", "plate", "Run slice {\"plate\": \"all\"} first.");
++        } else {
++            int plate = agent_plate_index(a);
++            if (plate != pl.get_curr_plate_index()) p.select_plate(plate);
++            if (!pl.get_plate(plate)->is_slice_result_valid()) throw AgentError("not_sliced", "plate " + std::to_string(plate) + " is not sliced", "plate", "Run slice first.");
++        }
++        if (p.is_background_process_slicing()) throw AgentError("busy", "slicing is running", "", "Wait for it to finish.");
++        boost::system::error_code ec;
++        fs::remove(fs::path(path), ec);
++        agent_set_file_path(from_u8(path));
++        p.export_gcode_3mf(all);
++        agent_clear_file_path();
++        if (!fs::exists(fs::path(path))) throw AgentError("failed", "the sliced file was not written", "path");
++        return json{{"path", path}, {"bytes", (uint64_t) fs::file_size(fs::path(path))}};
++    });
++
++    // A PNG of a plate, rendered like the plate thumbnails (objects of the plate, bed outline).
++    agent_add_tool(s, "view_render", [](const AgentArgs &a) -> AgentReply {
++        Plater     &p     = agent_plater();
++        int         plate = agent_plate_index(a);
++        std::string view  = agent_lower(a.str_or("view", "iso"));
++        int         w     = a.int_or("width", 1024), h = a.int_or("height", a.int_or("width", 1024));
++        if (w < 16 || h < 16 || w > 4096 || h > 4096) throw AgentError("invalid_param", "width / height must be 16..4096", "width");
++        Camera::ViewAngleType angle;
++        if (view == "iso") angle = Camera::ViewAngleType::Iso;
++        else if (view == "top") angle = Camera::ViewAngleType::Top;
++        else if (view == "bottom") angle = Camera::ViewAngleType::Bottom;
++        else if (view == "front") angle = Camera::ViewAngleType::Front;
++        else if (view == "rear") angle = Camera::ViewAngleType::Rear;
++        else if (view == "left") angle = Camera::ViewAngleType::Left;
++        else if (view == "right") angle = Camera::ViewAngleType::Right;
++        else if (view == "topfront") angle = Camera::ViewAngleType::Top_Front;
++        else throw AgentError("invalid_param", "unknown view " + view, "view", "Use iso, top, bottom, front, rear, left, right or topfront.");
++        if (p.get_partplate_list().get_plate(plate)->empty())
++            throw AgentError("invalid_state", "plate " + std::to_string(plate) + " has no objects to render", "plate");
++        ThumbnailData    data;
++        ThumbnailsParams params{{}, false, true, true, true, plate};
++        params.background_color = Vec4f(0.f, 0.f, 0.f, 0.f);
++        p.get_view3D_canvas3D()->render_thumbnail(data, (unsigned) w, (unsigned) h, params, Camera::EType::Perspective, angle);
++        if (!data.is_valid()) throw AgentError("failed", "the render failed");
++        size_t opaque = 0;
++        for (size_t i = 3; i < data.pixels.size(); i += 4) if (data.pixels[i] > 0) ++opaque;
++        if (opaque == 0) throw AgentError("failed", "the render came out blank");
++        std::string png;
++        if (!png_from_thumbnail(data, png)) throw AgentError("failed", "PNG encoding failed");
++        AgentReply r(json{{"plate", plate}, {"view", view}, {"width", data.width}, {"height", data.height},
++                          {"coverage", round_to(double(opaque) / (double(data.width) * data.height), 3)}});
++        r.images.push_back({"image/png", png});
++        return r;
++    });
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/GUI_Utils.hpp b/src/slic3r/GUI/GUI_Utils.hpp
+index e35dc97..2b5c7d9 100644
+--- a/src/slic3r/GUI/GUI_Utils.hpp
++++ b/src/slic3r/GUI/GUI_Utils.hpp
+@@ -139,6 +139,13 @@ extern std::deque<wxDialog*> dialogStack;
+ // modal loop can be flagged to exit in one pass (used during app shutdown).
+ extern bool dialogStackForceEnd;
+ 
++// Agent control (AgentUiHooks.cpp): while an agent tool runs, a modal dialog is answered
++// without being shown (and reported back to the agent). Returns true when it answered.
++bool agent_intercept_modal(wxWindow *dialog, int &result);
++// Agent control: the path an agent tool gave for the file dialog of the action it runs. The action
++// uses it instead of showing its file dialog. Returns true (and clears it) when one is pending.
++bool agent_take_file_path(wxString &path);
++
+ template<class P> class DPIAware : public P
+ {
+ public:
+@@ -273,6 +280,9 @@ public:
+ 
+     int ShowModal()
+     {
++        int agent_result = 0;
++        if (agent_intercept_modal(this, agent_result))
++            return agent_result;
+         dialogStack.push_front(this);
+         int r = wxDialog::ShowModal();
+         dialogStack.pop_front();
+diff --git a/src/slic3r/GUI/MsgDialog.cpp b/src/slic3r/GUI/MsgDialog.cpp
+index a8746f0..e66e06b 100644
+--- a/src/slic3r/GUI/MsgDialog.cpp
++++ b/src/slic3r/GUI/MsgDialog.cpp
+@@ -726,6 +726,9 @@ int RichMessageDialog::ShowModal()
+     }
+     Layout();
+ 
++    int agent_result = 0;
++    if (agent_intercept_modal(this, agent_result))
++        return agent_result;
+     return wxDialog::ShowModal();
+ }
+ 
+diff --git a/src/slic3r/GUI/NotificationManager.cpp b/src/slic3r/GUI/NotificationManager.cpp
+index dcc15dd..5288a1b 100644
+--- a/src/slic3r/GUI/NotificationManager.cpp
++++ b/src/slic3r/GUI/NotificationManager.cpp
+@@ -2397,6 +2397,20 @@ void NotificationManager::remove_notification_of_type(const NotificationType typ
+     }
+ }
+ 
++std::vector<NotificationManager::AgentNotice> NotificationManager::agent_active_notifications() const
++{
++    std::vector<AgentNotice> out;
++    for (const std::unique_ptr<PopNotification> &n : m_pop_notifications) {
++        if (!n || n->is_finished())
++            continue;
++        const NotificationData &d = n->get_data();
++        std::string text = d.text1;
++        if (!d.text2.empty()) text += (text.empty() ? "" : " ") + d.text2;
++        out.push_back({d.type, d.level, text});
++    }
++    return out;
++}
++
+ bool NotificationManager::has_notification_of_type(const NotificationType type) {
+     for (const std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
+         if (notification->get_type() == type) {
+diff --git a/src/slic3r/GUI/NotificationManager.hpp b/src/slic3r/GUI/NotificationManager.hpp
+index 75e3ce3..1346983 100644
+--- a/src/slic3r/GUI/NotificationManager.hpp
++++ b/src/slic3r/GUI/NotificationManager.hpp
+@@ -355,6 +355,9 @@ public:
+     void close_notifications_of_type_except(const NotificationType type, const std::vector<std::string> &keep_texts);
+     void remove_notification_of_type(const NotificationType type, bool remove_all = false);
+     bool has_notification_of_type(const NotificationType type);
++    // Agent control: the notifications currently shown (not closed), most important last.
++    struct AgentNotice { NotificationType type; NotificationLevel level; std::string text; };
++    std::vector<AgentNotice> agent_active_notifications() const;
+     void clear_all();
+ 	// Hides warnings in G-code preview. Should be called from plater only when 3d view/ preview is changed
+     void set_canvas_type(ECanvasType t_canvas_type);
+diff --git a/src/slic3r/GUI/Plater.cpp b/src/slic3r/GUI/Plater.cpp
+index 3e15b12..331d396 100644
+--- a/src/slic3r/GUI/Plater.cpp
++++ b/src/slic3r/GUI/Plater.cpp
+@@ -14719,6 +14719,8 @@ bool delete_file_name_redundant_suffix(fs::path &path, const std::wstring &suffi
+ 
+ wxString Plater::priv::get_export_file(GUI::FileType file_type)
+ {
++    if (wxString agent_path; agent_take_file_path(agent_path))
++        return agent_path;
+     wxString wildcard;
+     switch (file_type) {
+         case FT_STL:
+@@ -27879,7 +27881,9 @@ void Plater::export_gcode(bool prefer_removable)
+     }
+ 
+     fs::path output_path;
+-    {
++    if (wxString agent_path; agent_take_file_path(agent_path)) {
++        output_path = into_path(agent_path);
++    } else {
+         std::string ext = default_output_file.extension().string();
+         wxFileDialog dlg(this, (printer_technology() == ptFFF) ? _L("Save G-code file as:") : _L("Save SLA file as:"),
+             start_dir,
+@@ -27980,8 +27984,10 @@ void Plater::export_gcode_3mf(bool export_all)
+             start_dir, from_path(default_output_file.filename()), GUI::file_wildcards(FT_GCODE_3MF, ""),
+             wxFD_SAVE | wxFD_OVERWRITE_PROMPT
+         );
+-        if (dlg.ShowModal() == wxID_OK) {
+-            output_path = into_path(dlg.GetPath());
++        wxString agent_path;
++        const bool from_agent = agent_take_file_path(agent_path);
++        if (from_agent || dlg.ShowModal() == wxID_OK) {
++            output_path = into_path(from_agent ? agent_path : dlg.GetPath());
+             delete_file_name_redundant_suffix(output_path, L".gcode.3mf");
+             if (boost::iends_with(output_path.string(), ".gcode")) {
+                 std::wstring temp_path = output_path.wstring();
+@@ -28215,11 +28221,15 @@ void Plater::export_stl(bool extended, bool selection_only, bool multi_stls)
+ 
+     wxString path;
+     if (multi_stls) {
++        if (wxString agent_path; agent_take_file_path(agent_path)) {
++            path = agent_path + "/";
++        } else {
+         wxDirDialog dlg(this, _L("Choose a directory"), from_u8(wxGetApp().app_config->get_last_dir()),
+                         wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+         if (dlg.ShowModal() == wxID_OK) {
+             path = dlg.GetPath() + "/";
+         }
++        }
+     } else {
+         path = p->get_export_file(FT_STL);
+     }
+-- 
+2.54.0 (Apple Git-157)
+

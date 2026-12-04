@@ -1,0 +1,99 @@
+From 4c0b540a06126b240fac560abe625da400d1681a Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 11:35:46 +0300
+Subject: [PATCH 05/11] Agent build: suppress auto-update popup; app_info
+ reports open_dialogs; ui_dismiss tool
+
+---
+ src/slic3r/GUI/AgentToolsApp.cpp | 38 ++++++++++++++++++++++++++++++++
+ src/slic3r/GUI/GUI_App.cpp       |  7 ++++++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/src/slic3r/GUI/AgentToolsApp.cpp b/src/slic3r/GUI/AgentToolsApp.cpp
+index aa173e0..6cd486b 100644
+--- a/src/slic3r/GUI/AgentToolsApp.cpp
++++ b/src/slic3r/GUI/AgentToolsApp.cpp
+@@ -7,6 +7,8 @@
+ #include "Notebook.hpp"
+ #include "slic3r/Utils/NetworkAgent.hpp"
+ #include "libslic3r_version.h"
++#include <wx/dialog.h>
++#include <wx/toplevel.h>
+ 
+ namespace Slic3r { namespace GUI {
+ 
+@@ -39,6 +41,20 @@ static int tab_index(const std::string &s)
+     throw AgentError("invalid_param", "`tab` must be home, prepare, preview, device, project or calibration", "tab");
+ }
+ 
++// Every currently-shown top-level dialog (an app-initiated popup an agent didn't trigger:
++// an update prompt, a tip, a consent box). The main frame is a wxFrame, so only dialogs match.
++static json open_dialogs_json()
++{
++    json arr = json::array();
++    for (auto it = wxTopLevelWindows.begin(); it != wxTopLevelWindows.end(); ++it) {
++        if (auto *dlg = dynamic_cast<wxDialog *>(*it)) {
++            if (dlg->IsShown())
++                arr.push_back({{"title", into_u8(dlg->GetTitle())}, {"modal", dlg->IsModal()}});
++        }
++    }
++    return arr;
++}
++
+ void register_agent_tools_app(AgentServer &s)
+ {
+     s.add("app_info", [](const AgentArgs &) -> AgentReply {
+@@ -61,10 +77,32 @@ void register_agent_tools_app(AgentServer &s)
+             j["project_path"]   = into_u8(app.plater()->get_project_filename(".3mf"));
+             j["unsaved_changes"] = app.plater()->is_project_dirty();
+         }
++        json dialogs = open_dialogs_json();
++        if (!dialogs.empty())
++            j["open_dialogs"] = dialogs;   // a popup is up; use ui_dismiss to clear it
+         j["tools"] = AgentServer::get().tool_names();
+         return j;
+     });
+ 
++    // Close any stray app-initiated popup (update prompt, tip, consent) so it can't block the UI.
++    s.add("ui_dismiss", [](const AgentArgs &a) -> AgentReply {
++        bool accept = a.boolean_or("accept", false);
++        json closed = json::array();
++        // Collect first (closing mutates the list), then close.
++        std::vector<wxDialog *> dialogs;
++        for (auto it = wxTopLevelWindows.begin(); it != wxTopLevelWindows.end(); ++it)
++            if (auto *dlg = dynamic_cast<wxDialog *>(*it))
++                if (dlg->IsShown()) dialogs.push_back(dlg);
++        for (auto *dlg : dialogs) {
++            closed.push_back(into_u8(dlg->GetTitle()));
++            if (dlg->IsModal())
++                dlg->EndModal(accept ? wxID_OK : wxID_CANCEL);
++            else
++                dlg->Close(true);
++        }
++        return json{{"dismissed", closed}};
++    });
++
+     s.add("ui_tab", [](const AgentArgs &a) -> AgentReply {
+         int idx = tab_index(a.str("tab"));
+         wxGetApp().mainframe->select_tab(size_t(idx));
+diff --git a/src/slic3r/GUI/GUI_App.cpp b/src/slic3r/GUI/GUI_App.cpp
+index bc4f1dc..bceea38 100644
+--- a/src/slic3r/GUI/GUI_App.cpp
++++ b/src/slic3r/GUI/GUI_App.cpp
+@@ -6463,6 +6463,13 @@ bool GUI_App::check_send_print_version_policy()
+ 
+ void GUI_App::check_new_version(bool show_tips, int by_user)
+ {
++    // Agent build: never raise the automatic "update available" popup. An update would
++    // replace this agent-enabled fork with the stock signed app. Manual Help > Check for
++    // Update (by_user != 0) still works.
++    if (by_user == 0) {
++        BOOST_LOG_TRIVIAL(info) << "agent build: skipping automatic version check";
++        return;
++    }
+     std::string platform = "windows";
+ 
+ #ifdef __WINDOWS__
+-- 
+2.54.0 (Apple Git-157)
+

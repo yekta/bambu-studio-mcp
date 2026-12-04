@@ -1,0 +1,1763 @@
+From a1acb6dbdb38da66dd7ca040e66fc310ae7601e3 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 13:09:42 +0300
+Subject: [PATCH 10/11] Agent tools: calibration
+ (calib_list/prepare/start/results/apply) and Filament Manager spools
+ (list/add/edit/delete/bind)
+
+calib_prepare builds the plate with the Prepare tab's generators and the presets the Calibration
+wizard picks; calib_start mirrors the wizard's on_cali_start (CalibUtils) with dry_run and confirm;
+calib_results reads the PA history (DevCalib); calib_apply = the wizard's save step. Spool tools use
+the Filament Manager's cloud client over the network plugin.
+---
+ src/slic3r/GUI/AgentToolsCalib.cpp | 1731 +++++++++++++++++++++++++++-
+ 1 file changed, 1729 insertions(+), 2 deletions(-)
+
+diff --git a/src/slic3r/GUI/AgentToolsCalib.cpp b/src/slic3r/GUI/AgentToolsCalib.cpp
+index 25c98ad..e25618f 100644
+--- a/src/slic3r/GUI/AgentToolsCalib.cpp
++++ b/src/slic3r/GUI/AgentToolsCalib.cpp
+@@ -1,11 +1,1738 @@
+-// Agent tools: calib (see AgentServer.hpp / AgentToolsCommon.hpp). Owned by one engineer; keep it compiling.
++// Agent tools: calibration, Filament Manager spools (see AgentServer.hpp / AgentToolsCommon.hpp and
++// docs/AGENT_TOOLS.md).
++//
++// Calibration
++//   calib_list     what the printer supports (Calibration tab start pages + Prepare tab Calibration menu)
++//   calib_prepare  builds the calibration plate in the Prepare tab with the app's generators
++//                  (Plater::calib_pa / calib_flowrate / calib_temp / calib_max_vol_speed / calib_retraction /
++//                  calib_VFA), with the presets the Calibration wizard would pick; nothing is sent.
++//   calib_start    the wizard's Start (PressureAdvanceWizard / FlowRateWizard / MaxVolumetricSpeedWizard
++//                  ::on_cali_start): the same CalibInfo / X1CCalibInfos, the same CalibUtils call. dry_run
++//                  returns the plan and the checks without sending.
++//   calib_results  the PA history table / last results the wizard and the history dialog read (DevCalib).
++//   calib_apply    the wizard's save step: CalibUtils::set_PA_calib_result / select / delete, or the
++//                  wizard's save_preset for flow ratio / max volumetric speed.
++// Filament Manager
++//   filament_spools_list / _spool_add / _spool_edit / _spool_delete / _spool_bind: the Filament Manager's
++//   cloud library (wgtFilaManagerCloudClient over the network plugin, the same requests the manager's
++//   dispatcher sends; the bodies are built with wgtFilaManagerCloudSync's converters).
+ #include "AgentToolsCommon.hpp"
++#include "AgentToolsDevice.hpp"
++
++#include <chrono>
++#include <future>
++#include <mutex>
++#include <set>
++#include <thread>
++#include <atomic>
++#include <ctime>
++#include <algorithm>
++
++#include <wx/stattext.h>
++
++#include <boost/algorithm/string.hpp>
++#include <boost/log/trivial.hpp>
++
++#include "GUI_App.hpp"
++#include "MainFrame.hpp"
++#include "Plater.hpp"
++#include "PartPlate.hpp"
++#include "Tab.hpp"
++#include "I18N.hpp"
++#include "BBLStatusBarSend.hpp"
++#include "CalibrationPanel.hpp"
++#include "CalibrationWizard.hpp"
++#include "DeviceManager.hpp"
++#include "DeviceCore/DevManager.h"
++#include "DeviceCore/DevCalib.h"
++#include "DeviceCore/DevConfig.h"
++#include "DeviceCore/DevExtruderSystem.h"
++#include "DeviceCore/DevFilaSystem.h"
++#include "DeviceCore/DevNozzleSystem.h"
++#include "DeviceCore/DevStorage.h"
++#include "slic3r/Utils/CalibUtils.hpp"
++#include "slic3r/Utils/NetworkAgent.hpp"
++#include "fila_manager/wgtFilaManagerStore.h"
++#include "fila_manager/wgtFilaManagerCloudClient.h"
++#include "fila_manager/wgtFilaManagerCloudSync.h"
++#include "fila_manager/wgtFilaManagerCloudDispatcher.h"
++#include "libslic3r/PresetBundle.hpp"
++#include "libslic3r/ParameterUtils.hpp"
++#include "libslic3r/Calib.hpp"
+ 
+ namespace Slic3r { namespace GUI {
+ 
++namespace {
++
++// ============================================================================ common
++
++const int MAX_PA_HISTORY_RESULTS_NUMS = 16; // CalibrationWizard.cpp
++
++enum class CT { FlowDynamics, FlowRate, MaxVol, PaLine, PaPattern, PaTower, Temp, Retraction, VFA };
++
++struct TypeInfo
++{
++    CT          ct;
++    const char *name;
++};
++const TypeInfo k_types[] = {{CT::FlowDynamics, "flow_dynamics"}, {CT::FlowRate, "flow_rate"}, {CT::MaxVol, "max_volumetric_speed"},
++                            {CT::PaLine, "pa_line"},             {CT::PaPattern, "pa_pattern"}, {CT::PaTower, "pa_tower"},
++                            {CT::Temp, "temperature"},           {CT::Retraction, "retraction"}, {CT::VFA, "vfa"}};
++
++CT parse_type(const AgentArgs &a)
++{
++    std::string t = agent_lower(a.str("type"));
++    for (auto &k : k_types)
++        if (t == k.name) return k.ct;
++    if (t == "pressure_advance" || t == "pa" || t == "k") return CT::FlowDynamics;
++    if (t == "flow_ratio" || t == "flowrate") return CT::FlowRate;
++    if (t == "max_flowrate" || t == "volumetric_speed") return CT::MaxVol;
++    if (t == "temp" || t == "temp_tower" || t == "temperature_tower") return CT::Temp;
++    throw AgentError("invalid_param", "unknown calibration type `" + t + "`", "type",
++                     "One of: flow_dynamics, flow_rate, max_volumetric_speed, pa_line, pa_pattern, pa_tower, temperature, retraction, vfa.");
++}
++
++const char *type_name(CT ct)
++{
++    for (auto &k : k_types)
++        if (k.ct == ct) return k.name;
++    return "?";
++}
++
++std::string u8(const wxString &s) { return s.ToUTF8().data(); }
++
++const char *bed_name(BedType b)
++{
++    switch (b) {
++    case btPC: return "cool_plate";
++    case btEP: return "engineering_plate";
++    case btPEI: return "high_temp_plate";
++    case btPTE: return "textured_pei_plate";
++    case btSuperTack: return "supertack_plate";
++    case bt3DEffect: return "3d_effect_plate";
++    default: return "default";
++    }
++}
++
++BedType parse_bed(const std::string &s0)
++{
++    std::string s = agent_lower(s0);
++    boost::replace_all(s, " ", "_");
++    if (s == "cool_plate" || s == "pc" || s == "cool") return btPC;
++    if (s == "engineering_plate" || s == "ep" || s == "eng_plate" || s == "engineering") return btEP;
++    if (s == "high_temp_plate" || s == "pei" || s == "smooth_pei" || s == "smooth_pei_plate" || s == "hot_plate") return btPEI;
++    if (s == "textured_pei_plate" || s == "pte" || s == "textured_plate" || s == "textured_pei" || s == "textured") return btPTE;
++    if (s == "supertack_plate" || s == "supertack") return btSuperTack;
++    if (s == "3d_effect_plate" || s == "3d_effect") return bt3DEffect;
++    throw AgentError("invalid_param", "unknown bed type `" + s0 + "`", "bed_type",
++                     "cool_plate, engineering_plate, high_temp_plate, textured_pei_plate, supertack_plate or 3d_effect_plate.");
++}
++
++// The wizard's printer preset (CalibrationPresetPage::get_printer_preset): the system printer preset of the
++// printer model with this nozzle.
++Preset *wizard_printer_preset(MachineObject *obj, float nozzle)
++{
++    if (!obj) return nullptr;
++    PresetBundle *pb  = wxGetApp().preset_bundle;
++    Preset       *res = nullptr;
++    for (auto it = pb->printers.begin(); it != pb->printers.end(); ++it) {
++        if (!it->is_system) continue;
++        auto       *noz          = dynamic_cast<ConfigOptionFloatsNullable *>(it->config.option("nozzle_diameter"));
++        std::string model_id     = it->get_current_printer_type(pb);
++        std::string printer_type = obj->printer_type;
++        if (obj->is_support_upgrade_kit && obj->installed_upgrade_kit) printer_type = "C12";
++        if (model_id == printer_type && noz && std::abs(noz->get_at(0) - nozzle) < 1e-3) res = &(*it);
++    }
++    return res;
++}
++
++// CalibrationPresetPage::get_print_preset: the printer preset's default process.
++Preset *wizard_print_preset(Preset *printer)
++{
++    if (!printer || !printer->config.has("default_print_profile")) return nullptr;
++    std::string    name = printer->config.opt_string("default_print_profile");
++    PresetBundle  *pb   = wxGetApp().preset_bundle;
++    for (auto it = pb->prints.begin(); it != pb->prints.end(); ++it)
++        if (it->name == name) return &(*it);
++    return nullptr;
++}
++
++// The filament preset the wizard's tray combobox picks (CalibrateFilamentComboBox::load_tray): a system
++// preset compatible with the printer preset with the tray's filament id, else a user one.
++Preset *wizard_filament_preset(Preset *printer, const std::string &filament_id)
++{
++    if (!printer || filament_id.empty()) return nullptr;
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    pb->set_calibrate_printer(printer->name);
++    std::set<std::string> names;
++    for (const Preset *p : pb->calibrate_filaments) names.insert(p->name);
++    auto &fs = pb->filaments.get_presets();
++    for (int pass = 0; pass < 2; ++pass)
++        for (auto &f : fs)
++            if (f.is_system == (pass == 0) && names.count(f.name) && f.filament_id == filament_id) return const_cast<Preset *>(&f);
++    return nullptr;
++}
++
++Preset *find_filament_preset(const std::string &name)
++{
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    // the saved preset, not the edited copy (a calibration may have modified the selected one)
++    Preset       *p  = pb->filaments.find_preset(name, false, true);
++    if (!p) p = pb->filaments.find_preset(pb->get_preset_name_by_alias(Preset::TYPE_FILAMENT, name), false, true);
++    if (!p) throw AgentError("not_found", "no filament preset named \"" + name + "\"", "filament_preset", "preset_list {\"kind\": \"filament\"} lists them.");
++    return p;
++}
++
++struct Tray
++{
++    int         tray_id = -1;
++    int         ams_id  = 0;
++    int         slot_id = 0;
++    std::string name, filament_id, type, color;
++    bool        exists = false;
++};
++
++std::vector<Tray> printer_trays(MachineObject *obj)
++{
++    std::vector<Tray> out;
++    if (!obj) return out;
++    for (auto &kv : CalibUtils::build_filament_ams_list(obj)) {
++        const DynamicPrintConfig &c = kv.second;
++        Tray t;
++        t.tray_id     = kv.first;
++        t.name        = c.opt_string("tray_name", 0u);
++        t.filament_id = c.opt_string("filament_id", 0u);
++        t.type        = c.opt_string("filament_type", 0u);
++        t.color       = c.opt_string("filament_colour", 0u);
++        t.exists      = c.opt_bool("filament_exist", 0u);
++        t.ams_id      = atoi(c.opt_string("ams_id", 0u).c_str());
++        t.slot_id     = atoi(c.opt_string("slot_id", 0u).c_str());
++        out.push_back(t);
++    }
++    return out;
++}
++
++json tray_json(const Tray &t, Preset *printer)
++{
++    json j = {{"tray", t.name}, {"tray_id", t.tray_id}, {"loaded", t.exists}};
++    if (t.exists) {
++        j["type"]        = t.type;
++        j["color"]       = t.color;
++        j["filament_id"] = t.filament_id;
++        Preset *fp       = wizard_filament_preset(printer, t.filament_id);
++        j["filament_preset"] = fp ? json(fp->name) : json(nullptr);
++    }
++    return j;
++}
++
++const Tray &pick_tray(const std::vector<Tray> &trays, const AgentArgs &a, const char *key = "tray")
++{
++    if (trays.empty()) throw AgentError("no_filament", "the printer reports no AMS trays or external spool", key, "Check printer_status (AMS / external spool).");
++    if (a.has(key)) {
++        const json &v = a.get(key);
++        for (auto &t : trays) {
++            if (v.is_number_integer() && t.tray_id == v.get<int>()) return t;
++            if (v.is_string()) {
++                std::string s = v.get<std::string>();
++                if (boost::iequals(s, t.name) || (boost::iequals(s, "ext") && boost::istarts_with(t.name, "ext")) || s == std::to_string(t.tray_id)) return t;
++            }
++        }
++        json names = json::array();
++        for (auto &t : trays) names.push_back(t.name + " (tray_id " + std::to_string(t.tray_id) + (t.exists ? ", " + t.type : ", empty") + ")");
++        throw AgentError("invalid_param", "no tray " + v.dump(), key, "Trays: " + names.dump());
++    }
++    for (auto &t : trays)
++        if (t.exists && t.tray_id >= 254) return t; // external spool first
++    for (auto &t : trays)
++        if (t.exists) return t;
++    throw AgentError("no_filament", "no tray has filament loaded", key, "Load filament (printer_ams) or pass `tray`.");
++}
++
++float printer_nozzle(MachineObject *obj, const AgentArgs &a)
++{
++    if (a.has("nozzle_diameter")) return float(a.num("nozzle_diameter"));
++    if (obj && obj->GetExtderSystem()) {
++        float d = obj->GetExtderSystem()->GetNozzleDiameter(MAIN_EXTRUDER_ID);
++        if (d > 0) return d;
++    }
++    return 0.4f;
++}
++
++// The wizard's default plate (CalibrationPresetPage: Textured PEI unless the printer model doesn't support it).
++BedType default_bed(Preset *printer)
++{
++    if (printer)
++        if (const VendorProfile::PrinterModel *pm = PresetUtils::system_printer_model(*printer)) {
++            auto &ns = pm->not_support_bed_types;
++            if (std::find(ns.begin(), ns.end(), "Textured PEI Plate") != ns.end()) {
++                const ConfigOptionDef *def = print_config_def.get("curr_bed_type");
++                for (size_t i = 0; i < def->enum_labels.size(); ++i)
++                    if (std::find(ns.begin(), ns.end(), def->enum_labels[i]) == ns.end()) return BedType(i + 1);
++            }
++        }
++    return btPTE;
++}
++
++MachineObject *find_printer_opt(const AgentArgs &a)
++{
++    DeviceManager *dev = wxGetApp().getDeviceManager();
++    if (!dev) return nullptr;
++    if (!a.has("id")) return dev->get_selected_machine();
++    return agentdev_find_printer(a, "id");
++}
++
++// get_preset_info of CalibrationWizard.cpp
++bool filament_temps(const DynamicConfig &config, BedType plate, int &nozzle_temp, int &bed_temp, float &max_vol)
++{
++    auto *nt = config.option<ConfigOptionIntsNullable>("nozzle_temperature");
++    auto *bt = config.option<ConfigOptionInts>(get_bed_temp_key(plate));
++    auto *ms = config.option<ConfigOptionFloatsNullable>("filament_max_volumetric_speed");
++    if (!nt || !bt || !ms) return false;
++    nozzle_temp = nt->get_at(0);
++    bed_temp    = bt->get_at(0);
++    max_vol     = ms->get_at(0);
++    return nozzle_temp >= 0 && bed_temp >= 0 && max_vol >= 0;
++}
++
++float filament_flow_ratio(const DynamicConfig &config)
++{
++    auto *o = config.option<ConfigOptionFloatsNullable>("filament_flow_ratio");
++    return o ? float(o->get_at(0)) : 0.98f;
++}
++
++std::string filament_type_of(Preset *fp)
++{
++    if (!fp) return "";
++    auto *o = fp->config.option<ConfigOptionStrings>("filament_type");
++    return o && !o->values.empty() ? o->values[0] : "";
++}
++
++// ---------------------------------------------------------------- parameters
++
++struct Plan
++{
++    CT           ct;
++    std::string  method = "manual"; // auto / manual
++    bool         new_auto = false;  // CALI_METHOD_NEW_AUTO
++    int          pass  = 1;
++    float        flow_ratio = 0;
++    Calib_Params params;
++    json         params_json = json::object();
++};
++
++double num_or(const AgentArgs &a, const char *k, double def) { return a.has(k) ? a.num(k) : def; }
++double r4(double v) { return std::round(v * 10000.0) / 10000.0; }
++
++// The Temperature dialog's per-material defaults (Temp_Calibration_Dlg::on_filament_type_changed).
++void temp_defaults(const std::string &type0, double &start, double &end)
++{
++    std::string t = boost::to_upper_copy(type0);
++    if (t == "ABS" || t == "ASA") { start = 270; end = 230; }
++    else if (t == "PETG") { start = 250; end = 230; }
++    else if (t == "PCTG") { start = 280; end = 240; }
++    else if (boost::starts_with(t, "TPU")) { start = 240; end = 210; }
++    else if (t == "PA-CF" || t == "PET-CF" || t == "PAHT-CF" || t == "PA6-CF") { start = 320; end = 280; }
++    else { start = 230; end = 190; }
++}
++
++bool is_bowden(MachineObject *obj)
++{
++    return obj && CalibUtils::get_extruder_type(obj, MAIN_EXTRUDER_ID) == ExtruderType::etBowden;
++}
++
++bool supports_auto(MachineObject *obj, CT ct)
++{
++    if (!obj) return false;
++    if (ct == CT::FlowDynamics) return obj->is_support_pa_calibration;
++    if (ct == CT::FlowRate) return obj->is_support_flow_calibration;
++    return false;
++}
++
++// Validate and fill the parameters exactly as the dialogs / wizard pages do.
++Plan make_plan(CT ct, const AgentArgs &a, MachineObject *obj, Preset *filament)
++{
++    Plan p;
++    p.ct = ct;
++    auto range = [&](double ds, double de, double dst) {
++        p.params.start = num_or(a, "start", ds);
++        p.params.end   = num_or(a, "end", de);
++        p.params.step  = num_or(a, "step", dst);
++    };
++    auto pa_valid = [&]() {
++        if (p.params.start < MIN_PA_K_VALUE || p.params.end > MAX_PA_K_VALUE || p.params.step < 0.001 || p.params.end < p.params.start + p.params.step)
++            throw AgentError("invalid_param", "invalid K range", "start", "start >= 0, end <= 2, end >= start + step, step >= 0.001.");
++    };
++    std::string method = agent_lower(a.str_or("method", ""));
++    switch (ct) {
++    case CT::FlowDynamics:
++    case CT::FlowRate: {
++        bool can_auto = supports_auto(obj, ct);
++        if (method.empty()) method = can_auto ? "auto" : "manual";
++        if (method != "auto" && method != "manual") throw AgentError("invalid_param", "`method` must be auto or manual", "method");
++        if (method == "auto" && obj && !can_auto)
++            throw AgentError("not_supported", std::string("this printer has no automatic ") + (ct == CT::FlowDynamics ? "flow dynamics" : "flow rate") + " calibration", "method",
++                             "Use \"method\": \"manual\".");
++        p.method = method;
++        p.new_auto = method == "auto" && ct == CT::FlowDynamics && obj && obj->GetCalib()->IsSupportNewAutoCali();
++        if (ct == CT::FlowDynamics) {
++            if (method == "manual") {
++                std::string style = agent_lower(a.str_or("pa_method", "line"));
++                p.params.mode = style == "pattern" ? CalibMode::Calib_PA_Pattern : CalibMode::Calib_PA_Line;
++                if (style != "line" && style != "pattern") throw AgentError("invalid_param", "`pa_method` must be line or pattern", "pa_method");
++                if (is_bowden(obj)) range(0, 0.5, 0.05); else range(0, 0.05, 0.005);
++                p.params.print_numbers = true;
++                pa_valid();
++                p.params_json = {{"pa_method", style}, {"start", p.params.start}, {"end", p.params.end}, {"step", p.params.step}};
++            } else {
++                p.params.mode = p.new_auto ? CalibMode::Calib_Auto_PA_Line : CalibMode::Calib_PA_Line;
++                p.params_json = {{"auto_mode", p.new_auto ? "new_auto (printed pattern read by the printer)" : "auto (printer measures)"}};
++            }
++        } else {
++            p.params.mode = CalibMode::Calib_Flow_Rate;
++            if (method == "manual") {
++                p.pass = a.int_or("pass", 1);
++                if (p.pass != 1 && p.pass != 2) throw AgentError("invalid_param", "`pass` must be 1 or 2", "pass");
++                if (p.pass == 2) {
++                    float fr = 0;
++                    if (a.has("flow_ratio")) fr = float(a.num("flow_ratio"));
++                    else if (filament) fr = filament_flow_ratio(filament->config);
++                    if (!(fr > 0.f && fr < 2.f)) throw AgentError("invalid_param", "pass 2 needs `flow_ratio` (0..2): the coarse result", "flow_ratio");
++                    p.flow_ratio = fr;
++                }
++                p.params_json = {{"pass", p.pass}};
++                if (p.pass == 2) p.params_json["flow_ratio"] = r4(p.flow_ratio);
++            }
++        }
++        break;
++    }
++    case CT::MaxVol: {
++        p.params.mode = CalibMode::Calib_Vol_speed_Tower;
++        double mv = 0;
++        if (filament)
++            if (auto *o = filament->config.option<ConfigOptionFloatsNullable>("filament_max_volumetric_speed")) mv = o->get_at(0);
++        // wizard: preset value -5 .. +5 step 0.5; Prepare-tab dialog: 5..20 step 0.5
++        if (mv > 5) range(mv - 5, mv + 5, 0.5); else range(5, 20, 0.5);
++        if (p.params.start <= 0 || p.params.step <= 0 || p.params.end < p.params.start + p.params.step)
++            throw AgentError("invalid_param", "invalid range", "start", "start > 0, step > 0, end >= start + step (mm³/s).");
++        p.params_json = {{"start", p.params.start}, {"end", p.params.end}, {"step", p.params.step}, {"unit", "mm3/s"}};
++        break;
++    }
++    case CT::PaLine:
++    case CT::PaPattern:
++    case CT::PaTower: {
++        bool bow = is_bowden(obj);
++        if (ct == CT::PaLine) { p.params.mode = CalibMode::Calib_PA_Line; range(0, bow ? 1.0 : 0.1, bow ? 0.02 : 0.002); }
++        if (ct == CT::PaPattern) { p.params.mode = CalibMode::Calib_PA_Pattern; range(0, bow ? 1.0 : 0.08, bow ? 0.05 : 0.005); }
++        if (ct == CT::PaTower) { p.params.mode = CalibMode::Calib_PA_Tower; range(0, bow ? 1.0 : 0.1, bow ? 0.02 : 0.002); }
++        p.params.print_numbers = a.boolean_or("print_numbers", ct != CT::PaTower);
++        pa_valid();
++        p.params_json = {{"start", p.params.start}, {"end", p.params.end}, {"step", p.params.step}, {"print_numbers", p.params.print_numbers}};
++        break;
++    }
++    case CT::Temp: {
++        double s = 230, e = 190;
++        temp_defaults(filament_type_of(filament), s, e);
++        p.params.mode  = CalibMode::Calib_Temp_Tower;
++        p.params.start = lround(num_or(a, "start", s));
++        p.params.end   = lround(num_or(a, "end", e));
++        p.params.step  = 5;
++        if (a.has("step") && a.num("step") != 5) throw AgentError("invalid_param", "the temperature tower always steps 5 °C", "step");
++        if (p.params.start > 350 || p.params.end < 180 || p.params.end > p.params.start - 5)
++            throw AgentError("invalid_param", "invalid temperature range", "start", "start (hottest) <= 350 °C, end (coolest) >= 180 °C, end <= start - 5.");
++        p.params_json = {{"start", p.params.start}, {"end", p.params.end}, {"step", 5}, {"unit", "°C"}};
++        break;
++    }
++    case CT::Retraction:
++        p.params.mode = CalibMode::Calib_Retraction_tower;
++        range(0, 2, 0.1);
++        if (p.params.start < 0 || p.params.step <= 0 || p.params.end < p.params.start + p.params.step)
++            throw AgentError("invalid_param", "invalid range", "start", "start >= 0, step > 0, end >= start + step (mm).");
++        p.params_json = {{"start", p.params.start}, {"end", p.params.end}, {"step", p.params.step}, {"unit", "mm"}};
++        break;
++    case CT::VFA:
++        p.params.mode = CalibMode::Calib_VFA_Tower;
++        range(40, 200, 10);
++        if (p.params.start <= 10 || p.params.step <= 0 || p.params.end < p.params.start + p.params.step)
++            throw AgentError("invalid_param", "invalid range", "start", "start > 10, step > 0, end >= start + step (mm/s).");
++        p.params_json = {{"start", p.params.start}, {"end", p.params.end}, {"step", p.params.step}, {"unit", "mm/s"}};
++        break;
++    }
++    if (ct == CT::FlowDynamics || ct == CT::FlowRate) p.params_json["method"] = p.method;
++    return p;
++}
++
++// Presets the wizard uses for this printer / nozzle / tray.
++struct Presets
++{
++    float   nozzle  = 0.4f;
++    Preset *printer = nullptr;
++    Preset *print   = nullptr;
++    Preset *filament = nullptr;
++    BedType bed     = btPTE;
++};
++
++Presets wizard_presets(MachineObject *obj, const AgentArgs &a, const Tray *tray)
++{
++    Presets ps;
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    ps.nozzle        = printer_nozzle(obj, a);
++    if (obj) {
++        ps.printer = wizard_printer_preset(obj, ps.nozzle);
++        if (!ps.printer)
++            throw AgentError("not_found", "no system printer preset for " + agentdev_u8(obj->get_printer_type_display_str()) + " with a " +
++                                              std::to_string(ps.nozzle).substr(0, 4) + " mm nozzle", "nozzle_diameter",
++                             "Pass the printer's real nozzle_diameter (printer_status.temps.nozzles).");
++    } else {
++        ps.printer = &pb->printers.get_edited_preset();
++    }
++    ps.print = obj ? wizard_print_preset(ps.printer) : &pb->prints.get_edited_preset();
++    if (a.has("filament_preset")) ps.filament = find_filament_preset(a.str("filament_preset"));
++    else if (tray) {
++        ps.filament = wizard_filament_preset(ps.printer, tray->filament_id);
++        if (!ps.filament)
++            throw AgentError("incompatible_filament", "no filament preset compatible with " + ps.printer->name + " matches tray " + tray->name + " (filament id \"" +
++                                                          tray->filament_id + "\")", "tray",
++                             "The wizard shows this tray as Incompatible. Set the tray's filament in the app/printer, or pass `filament_preset`.");
++    } else {
++        ps.filament = &pb->filaments.get_edited_preset();
++    }
++    ps.bed = a.has("bed_type") ? parse_bed(a.str("bed_type")) : default_bed(ps.printer);
++    return ps;
++}
++
++json presets_json(const Presets &ps)
++{
++    return {{"printer", ps.printer ? json(ps.printer->name) : json(nullptr)},
++            {"process", ps.print ? json(ps.print->name) : json(nullptr)},
++            {"filament", ps.filament ? json(ps.filament->name) : json(nullptr)},
++            {"filament_id", ps.filament ? json(ps.filament->filament_id) : json(nullptr)},
++            {"nozzle_diameter", std::round(ps.nozzle * 100) / 100.0},
++            {"bed_type", bed_name(ps.bed)}};
++}
++
++// The printer state checks of CalibUtils::send_to_print (it would refuse with these messages).
++json printer_checks(MachineObject *obj)
++{
++    json errs = json::array();
++    if (!obj) return errs;
++    if (!obj->is_online()) errs.push_back("the printer is offline");
++    else if (obj->is_connecting() || !obj->is_connected()) errs.push_back("Printer is not connected yet.");
++    if (obj->is_in_upgrading()) errs.push_back(u8(_L("Cannot send the print job when the printer is updating firmware")));
++    else if (obj->is_system_printing()) errs.push_back(u8(_L("The printer is executing instructions. Please restart printing after it ends")));
++    else if (obj->is_in_printing()) errs.push_back(u8(_L("The printer is busy on other print job")));
++    else if (!obj->GetConfig()->SupportPrintWithoutSD() && obj->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::NO_SDCARD)
++        errs.push_back(u8(_L("Storage needs to be inserted before printing.")));
++    if (obj->is_lan_mode_printer() && obj->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::NO_SDCARD && !obj->is_support_print_with_emmc)
++        errs.push_back(u8(_L("Storage needs to be inserted before printing via LAN.")));
++    return errs;
++}
++
++// ============================================================================ calib_list
++
++json param_spec(CT ct, MachineObject *obj, Preset *filament)
++{
++    switch (ct) {
++    case CT::FlowDynamics:
++        return {{"method", {{"values", supports_auto(obj, ct) || !obj ? json{"auto", "manual"} : json{"manual"}}}},
++                {"pa_method", {{"values", {"line", "pattern"}}, {"default", "line"}, {"for", "manual"}}},
++                {"start", {{"default", 0}, {"min", 0}}},
++                {"end", {{"default", is_bowden(obj) ? 0.5 : 0.05}, {"max", 2}}},
++                {"step", {{"default", is_bowden(obj) ? 0.05 : 0.005}, {"min", 0.001}}}};
++    case CT::FlowRate:
++        return {{"method", {{"values", supports_auto(obj, ct) || !obj ? json{"auto", "manual"} : json{"manual"}}}},
++                {"pass", {{"values", {1, 2}}, {"default", 1}, {"for", "manual"}, {"note", "1: coarse -20%..+5%; 2: fine around `flow_ratio`"}}},
++                {"flow_ratio", {{"for", "pass 2"}, {"default", filament ? filament_flow_ratio(filament->config) : 0.98}}}};
++    case CT::MaxVol: {
++        double mv = 0;
++        if (filament)
++            if (auto *o = filament->config.option<ConfigOptionFloatsNullable>("filament_max_volumetric_speed")) mv = o->get_at(0);
++        return {{"unit", "mm3/s"}, {"start", {{"default", mv > 5 ? mv - 5 : 5}, {"min_exclusive", 0}}}, {"end", {{"default", mv > 5 ? mv + 5 : 20}}}, {"step", {{"default", 0.5}}}};
++    }
++    case CT::PaLine: return {{"start", {{"default", 0}}}, {"end", {{"default", 0.1}, {"max", 2}}}, {"step", {{"default", 0.002}, {"min", 0.001}}}, {"print_numbers", {{"default", true}}}};
++    case CT::PaPattern: return {{"start", {{"default", 0}}}, {"end", {{"default", 0.08}, {"max", 2}}}, {"step", {{"default", 0.005}, {"min", 0.001}}}, {"print_numbers", {{"default", true}}}};
++    case CT::PaTower: return {{"start", {{"default", 0}}}, {"end", {{"default", 0.1}, {"max", 2}}}, {"step", {{"default", 0.002}, {"min", 0.001}}}};
++    case CT::Temp: {
++        double s = 230, e = 190;
++        temp_defaults(filament_type_of(filament), s, e);
++        return {{"unit", "°C"}, {"start", {{"default", s}, {"max", 350}, {"note", "hottest block"}}}, {"end", {{"default", e}, {"min", 180}}}, {"step", {{"fixed", 5}}}};
++    }
++    case CT::Retraction: return {{"unit", "mm"}, {"start", {{"default", 0}}}, {"end", {{"default", 2}}}, {"step", {{"default", 0.1}}}};
++    case CT::VFA: return {{"unit", "mm/s"}, {"start", {{"default", 40}, {"min_exclusive", 10}}}, {"end", {{"default", 200}}}, {"step", {{"default", 10}}}};
++    }
++    return json::object();
++}
++
++AgentReply calib_list(const AgentArgs &a)
++{
++    MachineObject *obj = find_printer_opt(a);
++    std::vector<Tray> trays = printer_trays(obj);
++    Presets ps;
++    const Tray *tray = nullptr;
++    for (auto &t : trays)
++        if (t.exists) { tray = &t; break; }
++    try { ps = wizard_presets(obj, a, nullptr); } catch (AgentError &) {}
++    Preset *fil = tray ? wizard_filament_preset(ps.printer, tray->filament_id) : &wxGetApp().preset_bundle->filaments.get_edited_preset();
++
++    json types = json::array();
++    auto add = [&](CT ct, const char *what, const char *where, bool start_ok, const char *notes) {
++        types.push_back({{"type", type_name(ct)}, {"what", what}, {"runs_in", where}, {"calib_start", start_ok}, {"params", param_spec(ct, obj, fil)}, {"notes", notes}});
++    };
++    add(CT::FlowDynamics, "Flow dynamics (pressure advance, K value)", "Calibration tab wizard", true,
++        "auto: the printer measures K itself; manual: prints PA lines/pattern, read the best K and save it with calib_apply.");
++    add(CT::FlowRate, "Flow rate (flow ratio)", "Calibration tab wizard", true,
++        "manual: pass 1 prints 9 blocks -20%..+5%, pass 2 refines; save the new ratio as a filament preset with calib_apply.");
++    add(CT::MaxVol, "Max volumetric speed", "Calibration wizard (CalibUtils) / Prepare tab Calibration menu", true, "A spiral tower whose speed rises with height.");
++    add(CT::PaLine, "Pressure advance test lines", "Prepare tab Calibration menu (and the wizard's manual flow dynamics)", true, "");
++    add(CT::PaPattern, "Pressure advance pattern", "Prepare tab Calibration menu (and the wizard's manual flow dynamics)", true, "");
++    add(CT::PaTower, "Pressure advance tower", "Prepare tab Calibration menu", false, "Prepare-only: slice and print it with print_send.");
++    add(CT::Temp, "Temperature tower", "Prepare tab Calibration menu / CalibUtils", true, "");
++    add(CT::Retraction, "Retraction tower", "Prepare tab Calibration menu / CalibUtils", true, "");
++    add(CT::VFA, "VFA speed tower", "Prepare tab Calibration menu / CalibUtils", true, "");
++
++    json out;
++    out["types"] = types;
++    if (obj) {
++        json p = agentdev_printer_summary(obj);
++        p["series"]          = obj->get_printer_series_str();
++        p["nozzle_diameter"] = std::round(printer_nozzle(obj, a) * 100) / 100.0;
++        p["auto_flow_dynamics"] = obj->is_support_pa_calibration;
++        p["auto_flow_dynamics_new"] = obj->GetCalib()->IsSupportNewAutoCali();
++        p["auto_flow_rate"]  = obj->is_support_flow_calibration;
++        p["extruder"]        = is_bowden(obj) ? "bowden" : "direct_drive";
++        out["printer"]       = p;
++        json tj = json::array();
++        for (auto &t : trays) tj.push_back(tray_json(t, ps.printer));
++        out["trays"] = tj;
++        out["presets"] = presets_json(ps);
++        out["checks"] = printer_checks(obj);
++    } else {
++        out["printer"] = nullptr;
++        out["note"]    = "No printer selected: pass `id` for printer-specific methods, trays and presets.";
++    }
++    return out;
++}
++
++// ---------------------------------------------------------------- generator dialogs
++// The Prepare-tab generators import resource models; the flow-rate 3mf opens the colour import wizard
++// (TextureImportDialog), whose correct answer is its "Skip" button (load the geometry only: the test model
++// is single-colour). The generic modal auto-answer can't press that button (it returns from ShowModal
++// without running the dialog), so the generator runs outside it and a watcher presses Skip on the real
++// dialog, and answers any other dialog with OK (recorded and returned as warnings).
++void collect_texts(wxWindow *w, std::string &out, int depth = 0)
++{
++    if (!w || depth > 12) return;
++    if (auto *st = dynamic_cast<wxStaticText *>(w)) {
++        std::string t = u8(st->GetLabel());
++        for (char &ch : t)
++            if ((unsigned char) ch < 0x20 && ch != '\n') ch = ' ';
++        if (!t.empty()) out += (out.empty() ? "" : "\n") + t;
++    }
++    for (wxWindow *c : w->GetChildren()) collect_texts(c, out, depth + 1);
++}
++
++class GeneratorDialogWatcher
++{
++public:
++    GeneratorDialogWatcher()
++    {
++        m_thread = std::thread([st = m_state]() {
++            while (!st->stop) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(250));
++                if (st->stop) break;
++                wxTheApp->CallAfter([st]() {
++                    if (st->stop) return;
++                    for (wxWindow *w : wxTopLevelWindows) {
++                        auto *d = dynamic_cast<wxDialog *>(w);
++                        if (!d || !d->IsModal() || !d->IsShown()) continue;
++                        AgentDialogRecord rec;
++                        rec.title = u8(d->GetTitle());
++                        collect_texts(d, rec.text);
++                        if (rec.text.size() > 400) rec.text = rec.text.substr(0, 400) + "...";
++                        if (boost::starts_with(rec.title, "Import Model") || d->FindWindow(wxID_HIGHEST + 205)) {
++                            rec.answer = "skip";
++                            wxCommandEvent ev(wxEVT_BUTTON, wxID_HIGHEST + 205); // TextureImportDialog::ID_BTN_SKIP
++                            ev.SetEventObject(d);
++                            d->GetEventHandler()->ProcessEvent(ev);
++                        } else {
++                            rec.answer = "ok";
++                            d->EndModal(wxID_OK);
++                        }
++                        std::lock_guard<std::mutex> lk(st->mx);
++                        st->records.push_back(rec);
++                        break;
++                    }
++                });
++            }
++        });
++    }
++    ~GeneratorDialogWatcher()
++    {
++        m_state->stop = true;
++        if (m_thread.joinable()) m_thread.join();
++    }
++    std::vector<AgentDialogRecord> records()
++    {
++        std::lock_guard<std::mutex> lk(m_state->mx);
++        return m_state->records;
++    }
++
++private:
++    struct State
++    {
++        std::atomic<bool>              stop{false};
++        std::mutex                     mx;
++        std::vector<AgentDialogRecord> records;
++    };
++    std::shared_ptr<State> m_state = std::make_shared<State>();
++    std::thread            m_thread;
++};
++
++// ============================================================================ calib_prepare
++
++json changed_settings()
++{
++    json out = json::object();
++    PresetBundle *pb = wxGetApp().preset_bundle;
++    auto collect = [&](const char *name, PresetCollection &c) {
++        json o = json::object();
++        for (const std::string &k : c.current_dirty_options()) {
++            const ConfigOption *opt = c.get_edited_preset().config.option(k);
++            if (opt) o[k] = opt->serialize();
++        }
++        out[name] = o;
++    };
++    collect("process", pb->prints);
++    collect("filament", pb->filaments);
++    collect("printer", pb->printers);
++    json objs = json::array();
++    Model &m = agent_plater().model();
++    for (size_t i = 0; i < m.objects.size(); ++i) {
++        json o = json::object();
++        for (const std::string &k : m.objects[i]->config.keys()) o[k] = m.objects[i]->config.option(k)->serialize();
++        objs.push_back({{"id", i}, {"name", m.objects[i]->name}, {"overrides", o}});
++    }
++    out["objects"] = objs;
++    return out;
++}
++
++AgentReply calib_prepare(const AgentArgs &a)
++{
++    CT          ct = parse_type(a);
++    json        out;
++    Plan        plan;
++    Presets     ps;
++    std::string tray_name;
++    bool        has_printer = false;
++
++    // ---- what the wizard would use; checks before touching anything
++    agent_gui([&]() {
++        AgentModalScope scope;
++        MachineObject    *obj   = find_printer_opt(a);
++        has_printer             = obj != nullptr;
++        std::vector<Tray> trays = printer_trays(obj);
++        const Tray       *tray  = nullptr;
++        if (obj && (!trays.empty() || a.has("tray"))) tray = &pick_tray(trays, a);
++        if (tray && !tray->exists) throw AgentError("no_filament", "tray " + tray->name + " is empty", "tray");
++        ps   = wizard_presets(obj, a, tray);
++        plan = make_plan(ct, a, obj, ps.filament);
++        if (!ps.print) throw AgentError("not_found", "the printer preset " + ps.printer->name + " has no default process preset", "nozzle_diameter");
++        if (tray) tray_name = tray->name;
++        out["printer"] = obj ? agentdev_printer_summary(obj) : json(nullptr);
++        out["tray"]    = tray ? tray_json(*tray, ps.printer) : json(nullptr);
++        out["checks"]  = printer_checks(obj);
++
++        Plater &p = agent_plater();
++        bool dirty_presets = false;
++        for (Tab *tab : wxGetApp().tabs_list) dirty_presets |= tab->current_preset_is_dirty();
++        if ((p.is_project_dirty() && !p.model().objects.empty()) || dirty_presets)
++            a.require_confirm("The calibration replaces the current project in the Prepare tab; its unsaved changes" +
++                              std::string(dirty_presets ? " (including modified presets)" : "") + " will be lost.");
++    });
++    out["type"]    = type_name(ct);
++    out["params"]  = plan.params_json;
++    out["presets"] = presets_json(ps);
++
++    bool auto_method = (ct == CT::FlowDynamics || ct == CT::FlowRate) && plan.method == "auto";
++    if (auto_method) {
++        // The printer calibrates itself: there is no model to generate (the wizard sends a command).
++        out["generated"] = false;
++        out["note"] = "Automatic calibration: the printer measures this itself, nothing is generated in the Prepare tab. calib_start sends it.";
++        return out;
++    }
++
++    // ---- new project, the wizard's presets
++    agent_gui([&]() {
++        AgentModalScope scope;
++        for (Tab *tab : wxGetApp().tabs_list)
++            if (tab->current_preset_is_dirty()) tab->m_presets->discard_current_changes();
++        wxGetApp().load_current_presets(false);
++        agent_plater().new_project(true);
++    });
++    AgentServer &srv = AgentServer::get();
++    srv.call("preset_select", {{"kind", "printer"}, {"name", ps.printer->name}, {"unsaved", "discard"}});
++    srv.call("preset_select", {{"kind", "process"}, {"name", ps.print->name}, {"unsaved", "discard"}});
++    srv.call("preset_select", {{"kind", "filament"}, {"name", ps.filament->name}, {"slot", 1}, {"unsaved", "discard"}});
++
++    // ---- the generator (as the Prepare tab's Calibration menu after its dialog)
++    std::vector<AgentDialogRecord> dlgs;
++    GeneratorDialogWatcher watcher;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        PresetBundle *pb = wxGetApp().preset_bundle;
++        // plate type of the calibration (the wizard's plate type)
++        pb->project_config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(ps.bed));
++        switch (ct) {
++        case CT::FlowDynamics: // manual: the wizard prints PA lines / pattern
++        case CT::PaLine:
++        case CT::PaPattern:
++        case CT::PaTower: p.calib_pa(plan.params); break;
++        case CT::FlowRate:
++            if (plan.pass == 2) {
++                // wizard: the fine pass starts from the coarse result
++                auto &cfg = pb->filaments.get_edited_preset().config;
++                if (auto *o = cfg.option<ConfigOptionFloatsNullable>("filament_flow_ratio"))
++                    for (auto &v : o->values) v = plan.flow_ratio;
++                wxGetApp().get_tab(Preset::TYPE_FILAMENT)->update_dirty();
++                wxGetApp().get_tab(Preset::TYPE_FILAMENT)->reload_config();
++            }
++            p.calib_flowrate(plan.pass);
++            break;
++        case CT::MaxVol: p.calib_max_vol_speed(plan.params); break;
++        case CT::Temp: p.calib_temp(plan.params); break;
++        case CT::Retraction: p.calib_retraction(plan.params); break;
++        case CT::VFA: p.calib_VFA(plan.params); break;
++        }
++        if (PartPlate *plate = p.get_partplate_list().get_plate(0)) plate->set_bed_type(ps.bed);
++        dlgs = watcher.records();
++        if (p.model().objects.empty())
++            throw AgentError("failed", "the calibration model was not generated", "type",
++                             dlgs.empty() ? std::string("Check the parameters.") : "The app said: " + dlgs[0].text);
++        for (auto &d : dlgs)
++            if (boost::icontains(d.text, "too large"))
++                throw AgentError("invalid_param", d.text, "step", "Narrow the range or increase the step.");
++    });
++
++    if (a.boolean_or("slice", false)) {
++        json r = srv.call("slice", {{"plate", 0}});
++        out["slice"] = r;
++    }
++    agent_gui([&]() {
++        AgentModalScope scope;
++        out["generated"] = true;
++        out["project"]   = agent_project_json();
++        out["changed_settings"] = changed_settings();
++        out["warnings"]  = agent_dialogs_json(dlgs);
++    });
++    json next = json::array({"view_render to look at it", "slice_plate / export_sliced_3mf"});
++    if (has_printer) next.push_back(std::string("calib_start {\"type\": \"") + type_name(ct) + "\", ...} (dry_run first) to run it the wizard's way");
++    out["next"] = next;
++    return out;
++}
++
++// ============================================================================ calib_start
++
++// Hidden owner of the send progress bar the wizard's preset page normally provides.
++std::shared_ptr<BBLStatusBarSend> send_bar()
++{
++    static wxPanel *panel = nullptr;
++    static std::shared_ptr<BBLStatusBarSend> bar;
++    if (!panel) {
++        panel = new wxPanel(wxGetApp().mainframe);
++        panel->Hide();
++    }
++    bar = std::make_shared<BBLStatusBarSend>(panel);
++    return bar;
++}
++
++struct StartPlan
++{
++    Plan        plan;
++    Presets     ps;
++    Tray        tray;
++    CalibInfo   info;            // manual / new auto
++    X1CCalibInfos x1c;           // auto
++    std::string call;            // CalibUtils function the wizard calls
++    json        j;
++};
++
++StartPlan build_start(CT ct, const AgentArgs &a, MachineObject *obj)
++{
++    StartPlan s;
++    std::vector<Tray> trays = printer_trays(obj);
++    s.tray = pick_tray(trays, a);
++    if (!s.tray.exists) throw AgentError("no_filament", "tray " + s.tray.name + " is empty", "tray");
++    s.ps   = wizard_presets(obj, a, &s.tray);
++    s.plan = make_plan(ct, a, obj, s.ps.filament);
++    if (ct == CT::PaTower)
++        throw AgentError("not_supported", "the pressure advance tower has no direct-start path in the app", "type",
++                         "Use calib_prepare {\"type\": \"pa_tower\"}, then slice_plate and print_send.");
++    if (!s.ps.print) throw AgentError("not_found", "the printer preset " + s.ps.printer->name + " has no default process preset", "nozzle_diameter");
++
++    int nozzle_temp = -1, bed_temp = -1;
++    float max_vol = -1;
++    filament_temps(s.ps.filament->config, s.ps.bed, nozzle_temp, bed_temp, max_vol);
++    const int extruder_id = MAIN_EXTRUDER_ID;
++    NozzleVolumeType nvt  = DevNozzle::ToNozzleVolumeType(obj->GetExtderSystem()->GetNozzleFlowType(extruder_id));
++
++    bool auto_method = (ct == CT::FlowDynamics || ct == CT::FlowRate) && s.plan.method == "auto";
++    if (auto_method && !s.plan.new_auto) {
++        // PressureAdvanceWizard / FlowRateWizard ::on_cali_start, CALI_METHOD_AUTO
++        X1CCalibInfos::X1CCalibInfo ci;
++        get_tray_ams_and_slot_id(obj, s.tray.tray_id, ci.ams_id, ci.slot_id, ci.tray_id);
++        ci.extruder_id          = extruder_id;
++        ci.extruder_type        = CalibUtils::get_extruder_type(obj, extruder_id);
++        ci.nozzle_volume_type   = nvt;
++        ci.nozzle_diameter      = s.ps.nozzle;
++        ci.filament_id          = s.ps.filament->filament_id;
++        ci.setting_id           = s.ps.filament->setting_id;
++        ci.bed_temp             = bed_temp;
++        ci.nozzle_temp          = nozzle_temp;
++        ci.max_volumetric_speed = max_vol;
++        if (ct == CT::FlowRate) ci.flow_rate = filament_flow_ratio(s.ps.filament->config);
++        s.x1c.calib_datas.push_back(ci);
++        s.x1c.cali_mode = ct == CT::FlowDynamics ? CalibMode::Calib_PA_Line : CalibMode::Calib_Flow_Rate;
++        if (ct == CT::FlowDynamics && !(obj->get_printer_series() == PrinterSeries::SERIES_X1 || obj->get_printer_arch() == PrinterArch::ARCH_I3))
++            throw AgentError("not_supported", "the wizard has no automatic flow dynamics for this printer series", "method", "Use \"method\": \"manual\".");
++        s.call = ct == CT::FlowDynamics ? "CalibUtils::calib_PA (mode 0 = auto) -> MachineObject::command_start_pa_calibration"
++                                        : "CalibUtils::calib_flowrate_X1C -> MachineObject::command_start_flow_ratio_calibration";
++        s.j["mqtt_command"] = {{"tray_id", ci.tray_id}, {"ams_id", ci.ams_id}, {"slot_id", ci.slot_id}, {"filament_id", ci.filament_id},
++                               {"setting_id", ci.setting_id}, {"nozzle_diameter", r4(ci.nozzle_diameter)}, {"nozzle_temp", ci.nozzle_temp},
++                               {"bed_temp", ci.bed_temp}, {"max_volumetric_speed", ci.max_volumetric_speed}};
++        if (ct == CT::FlowRate) s.j["mqtt_command"]["flow_rate"] = r4(ci.flow_rate);
++        return s;
++    }
++
++    // manual / new auto / generators: CalibInfo (the wizard's manual branch)
++    CalibInfo &ci = s.info;
++    int selected_tray_id = 0;
++    ci.dev_id = obj->get_dev_id();
++    get_tray_ams_and_slot_id(obj, s.tray.tray_id, ci.ams_id, ci.slot_id, selected_tray_id);
++    ci.extruder_id        = extruder_id;
++    ci.extruder_type      = CalibUtils::get_extruder_type(obj, extruder_id);
++    ci.nozzle_volume_type = nvt;
++    ci.select_ams         = std::to_string(selected_tray_id);
++    ci.nozzle_pos_id      = extruder_id; // FilamentComboBox::get_selected_filament_info: no rack -> extruder id
++    ci.nozzle_diameter    = s.ps.nozzle;
++    ci.bed_type           = s.ps.bed;
++    ci.printer_prest      = s.ps.printer;
++    ci.print_prest        = s.ps.print;
++    ci.filament_prest     = s.ps.filament; // replaced by a "_temp" copy at start, as the wizard does
++    ci.filament_color     = s.tray.color;
++    ci.params             = s.plan.params;
++    if (ct == CT::FlowDynamics && s.plan.new_auto) {
++        ci.index       = 0;
++        ci.params.mode = CalibMode::Calib_Auto_PA_Line;
++        s.call         = "CalibUtils::calib_generic_auto_pa_cali";
++    } else {
++        switch (ct) {
++        case CT::FlowDynamics:
++        case CT::PaLine:
++        case CT::PaPattern: s.call = "CalibUtils::calib_generic_PA"; break;
++        case CT::FlowRate: s.call = "CalibUtils::calib_flowrate (pass " + std::to_string(s.plan.pass) + ")"; break;
++        case CT::MaxVol: s.call = "CalibUtils::calib_max_vol_speed"; break;
++        case CT::Temp: s.call = "CalibUtils::calib_temptue"; break;
++        case CT::Retraction: s.call = "CalibUtils::calib_retraction"; break;
++        case CT::VFA: s.call = "CalibUtils::calib_VFA"; break;
++        default: break;
++        }
++    }
++    s.j["print_job"] = {{"project_name", "(the calibration name, e.g. \"Flow Dynamics Calibration\")"},
++                        {"calibration_task", true},
++                        {"route", obj->is_lan_mode_printer() ? "lan: start_local_print (FTP upload + MQTT)" : "cloud: start_print"},
++                        {"ams_mapping", "[" + ci.select_ams + "]"},
++                        {"ams_mapping2", {{{"ams_id", ci.ams_id}, {"slot_id", ci.slot_id}}}},
++                        {"use_ams", !devPrinterUtil::IsVirtualSlot(ci.select_ams)},
++                        {"bed_type", bed_name(ci.bed_type)},
++                        {"bed_leveling", true}};
++    return s;
++}
++
++AgentReply calib_start(const AgentArgs &a)
++{
++    CT   ct      = parse_type(a);
++    bool dry_run = a.boolean_or("dry_run", false);
++    json result;
++    std::string dev_id;
++
++    agent_gui([&]() {
++        if (!a.has("id")) throw AgentError("invalid_param", "`id` (the printer) is required", "id", "printer_list lists them.");
++        MachineObject *obj = agentdev_find_printer(a, "id");
++        dev_id             = obj->get_dev_id();
++        StartPlan s        = build_start(ct, a, obj);
++
++        json errors = printer_checks(obj);
++        json warnings = json::array();
++        wxString err;
++        bool auto_old = !s.x1c.calib_datas.empty();
++        // the wizard's own pre-checks (read-only)
++        if (auto_old) {
++            if (ct == CT::FlowDynamics && !CalibUtils::check_tpu_volume_type_before_cali(CalibMode::Calib_Auto_PA_Line, s.x1c, err)) errors.push_back(u8(err));
++            err.clear();
++            if (!CalibUtils::check_printable_status_before_cali(obj, s.x1c, err)) errors.push_back(u8(err));
++        } else {
++            if (!CalibUtils::check_printable_status_before_cali(obj, s.info, err)) errors.push_back(u8(err));
++            err.clear();
++            if (!CalibUtils::check_tpu_volume_type_before_cali(s.info.params.mode, std::vector<CalibInfo>{s.info}, err)) errors.push_back(u8(err));
++        }
++        if (ct == CT::FlowDynamics && s.plan.method == "manual" && obj->get_printer_series() != PrinterSeries::SERIES_X1) {
++            PaHistoryFilter f = obj->GetCalib()->GetPaHistoryFilter();
++            f.set_nozzle_diameter(DevNozzle::ToNozzleDiameterType(s.ps.nozzle));
++            if (f.count() >= MAX_PA_HISTORY_RESULTS_NUMS)
++                warnings.push_back("This printer holds only " + std::to_string(MAX_PA_HISTORY_RESULTS_NUMS) +
++                                   " flow dynamics results per nozzle and it is full: the result can't be saved unless one is deleted (calib_apply delete_index).");
++        }
++        result["printer"] = agentdev_printer_summary(obj);
++        result["type"]    = type_name(ct);
++        result["method"]  = (ct == CT::FlowDynamics || ct == CT::FlowRate) ? json(s.plan.new_auto ? "auto (new)" : s.plan.method) : json("manual");
++        result["params"]  = s.plan.params_json;
++        result["presets"] = presets_json(s.ps);
++        result["tray"]    = tray_json(s.tray, s.ps.printer);
++        result["wizard_call"] = s.call;
++        for (auto it = s.j.begin(); it != s.j.end(); ++it) result[it.key()] = it.value();
++        result["errors"]   = errors;
++        result["warnings"] = warnings;
++        result["ready"]    = errors.empty();
++        if (!obj->is_lan_mode_printer())
++            result["warnings"].push_back(auto_old ?
++                "Cloud printer: the automatic calibration is a signed print command (extrusion_cali); Bambu's plugin refuses print commands from this "
++                "unsigned app (pause/resume/stop return -2), so it is expected to be refused. Route it through the signed app if needed." :
++                "Cloud printer: Bambu's plugin refuses print jobs from this unsigned app (start_print -26), so this calibration print is expected "
++                "to fail at the plugin. Route it through the signed app if needed.");
++        if (dry_run) return;
++
++        if (!errors.empty())
++            throw AgentError("precheck_failed", errors[0].get<std::string>(), "id", "Fix it on the printer and retry; dry_run shows every check.");
++        a.require_confirm("This starts a " + std::string(type_name(ct)) + " calibration on " + obj->get_dev_name() + " (" + dev_id +
++                          "): the printer heats up and prints/measures. The plate must be empty.");
++
++        // ---- the wizard's start (CalibUtils works on the Device tab's printer)
++        if (agentdev_manager().get_selected_machine() != obj) agentdev_select_printer(obj);
++        obj = agentdev_manager().get_selected_machine();
++        if (!obj || obj->get_dev_id() != dev_id) throw AgentError("select_failed", "could not select the printer", "id");
++        err.clear();
++        if (auto_old) {
++            if (ct == CT::FlowDynamics) {
++                obj->GetCalib()->ResetPAResult();
++                CalibUtils::calib_PA(s.x1c, 0, err);
++            } else {
++                obj->GetCalib()->ResetFlowRateResult();
++                CalibUtils::calib_flowrate_X1C(s.x1c, err);
++            }
++        } else {
++            std::unique_ptr<Preset> temp;
++            Preset *src = s.ps.filament;
++            temp = std::make_unique<Preset>(src->type, src->name + "_temp");
++            temp->config      = src->config;
++            temp->filament_id = src->filament_id;
++            if (ct == CT::FlowRate && s.plan.pass == 2)
++                if (auto *o = temp->config.option<ConfigOptionFloatsNullable>("filament_flow_ratio"))
++                    for (auto &v : o->values) v = s.plan.flow_ratio;
++            s.info.filament_prest = temp.get();
++            s.info.process_bar    = send_bar();
++            bool ok = true;
++            if (ct == CT::FlowDynamics && s.plan.new_auto) {
++                obj->GetCalib()->ResetPAResult();
++                ok = CalibUtils::calib_generic_auto_pa_cali({s.info}, err);
++            } else
++                switch (ct) {
++                case CT::FlowDynamics:
++                case CT::PaLine:
++                case CT::PaPattern:
++                    obj->GetCalib()->ResetPAResult();
++                    obj->GetCalib()->SetManualPaCalibMethod(s.info.params.mode == CalibMode::Calib_PA_Pattern ? ManualPaCaliMethod::PA_PATTERN : ManualPaCaliMethod::PA_LINE);
++                    ok = CalibUtils::calib_generic_PA(s.info, err);
++                    break;
++                case CT::FlowRate:
++                    obj->GetCalib()->ResetFlowRateResult();
++                    ok = CalibUtils::calib_flowrate(s.plan.pass, s.info, err);
++                    break;
++                case CT::MaxVol: CalibUtils::calib_max_vol_speed(s.info, err); break;
++                case CT::Temp: CalibUtils::calib_temptue(s.info, err); break;
++                case CT::Retraction: CalibUtils::calib_retraction(s.info, err); break;
++                case CT::VFA: CalibUtils::calib_VFA(s.info, err); break;
++                default: break;
++                }
++            static std::vector<std::unique_ptr<Preset>> keep; // the print job reads it while sending
++            keep.push_back(std::move(temp));
++            if (!ok && err.empty()) err = "the calibration could not be generated";
++        }
++        if (!err.empty()) throw AgentError("start_failed", u8(err), "type");
++        obj->calib_send_status = CalibSendStatus::SENDING;
++        result["started"] = true;
++    });
++    if (dry_run) {
++        result["dry_run"] = true;
++        return result;
++    }
++    if (CalibUtils::print_job) {
++        agentdev_wait_until([]() { return !(CalibUtils::print_job && CalibUtils::print_job->is_running()); }, a.num_or("timeout_s", 60));
++        agent_gui([&]() {
++            auto job = CalibUtils::print_job;
++            result["job"] = {{"running", job && job->is_running()}, {"finished", job && job->is_finished()}, {"stage", job ? job->get_print_stage() : -1}};
++        });
++    }
++    return result;
++}
++
++// ============================================================================ calib_results / calib_apply
++
++const char *nvt_name(NozzleVolumeType t)
++{
++    switch (t) {
++    case NozzleVolumeType::nvtStandard: return "standard";
++    case NozzleVolumeType::nvtHighFlow: return "high_flow";
++    case NozzleVolumeType::nvtHybrid: return "hybrid";
++    default: return "other";
++    }
++}
++
++json pa_json(const PACalibResult &r)
++{
++    json j = {{"cali_idx", r.cali_idx}, {"name", r.name}, {"filament_id", r.filament_id}, {"setting_id", r.setting_id}, {"k", r4(r.k_value)},
++              {"n", r4(r.n_coef)}, {"nozzle_diameter", r4(r.nozzle_diameter)}, {"extruder_id", r.extruder_id}, {"nozzle_volume_type", nvt_name(r.nozzle_volume_type)}};
++    if (r.tray_id >= 0) j["tray_id"] = r.tray_id;
++    if (r.nozzle_pos_id >= 0) j["nozzle_pos_id"] = r.nozzle_pos_id;
++    if (!r.nozzle_sn.empty()) j["nozzle_sn"] = r.nozzle_sn;
++    if (r.confidence >= 0) j["confidence"] = r.confidence == 0 ? "success" : r.confidence == 1 ? "uncertain" : "failed";
++    for (auto &p : wxGetApp().preset_bundle->filaments.get_presets())
++        if (p.is_system && !r.filament_id.empty() && p.filament_id == r.filament_id) {
++            j["filament"] = p.alias.empty() ? p.name : p.alias;
++            break;
++        }
++    return j;
++}
++
++// HistoryWindow::update: refresh the PA history from the printer (extrusion_cali_get) and wait.
++bool fetch_pa_history(const std::string &dev_id, bool refresh, double timeout_s)
++{
++    agent_gui([&]() {
++        MachineObject *obj = agentdev_manager().get_my_machine(dev_id);
++        if (!obj) return;
++        auto *calib = obj->GetCalib();
++        if (refresh || calib->IsVersionExpired()) {
++            if (calib->PrepareFetchQueue()) calib->SyncCalibVersion();
++        }
++        calib->SendNextFetch();
++    });
++    bool ready = false;
++    agentdev_wait_until([&]() {
++        MachineObject *obj = agentdev_manager().get_my_machine(dev_id);
++        if (!obj) return true;
++        auto *calib = obj->GetCalib();
++        if (calib->IsVersionExpired() && calib->PrepareFetchQueue()) calib->SyncCalibVersion();
++        calib->SendNextFetch();
++        ready = calib->IsPAHistoryReady();
++        return ready;
++    }, timeout_s);
++    return ready;
++}
++
++MachineObject *printer_required(const AgentArgs &a)
++{
++    if (!a.has("id")) throw AgentError("invalid_param", "`id` (the printer) is required", "id", "printer_list lists them.");
++    MachineObject *obj = agentdev_find_printer(a, "id");
++    if (!obj->is_online()) throw AgentError("printer_offline", "printer `" + obj->get_dev_id() + "` is offline", "id");
++    return obj;
++}
++
++AgentReply calib_results(const AgentArgs &a)
++{
++    std::string dev_id;
++    bool selected_now = false;
++    agent_gui([&]() {
++        MachineObject *obj = printer_required(a);
++        dev_id             = obj->get_dev_id();
++        // The Calibration tab and its history work on the Device tab's printer; the printer's replies are
++        // only received for it (cloud MQTT subscription), so select it as the Calibration tab does.
++        if (agentdev_manager().get_selected_machine() != obj) {
++            agentdev_select_printer(obj);
++            selected_now = true;
++        }
++    });
++    if (selected_now) agentdev_wait_until([&]() { auto *o = agentdev_manager().get_my_machine(dev_id); return o && o->is_info_ready(); }, 10);
++    bool ready = fetch_pa_history(dev_id, a.boolean_or("refresh", true), a.num_or("timeout_s", 20));
++
++    json out;
++    agent_gui([&]() {
++        MachineObject *obj = agentdev_manager().get_my_machine(dev_id);
++        if (!obj) throw AgentError("printer_not_found", "the printer disappeared", "id");
++        auto *calib = obj->GetCalib();
++        PaHistoryFilter f = calib->GetPaHistoryFilter();
++        if (a.has("nozzle_diameter")) f.set_nozzle_diameter(DevNozzle::ToNozzleDiameterType(float(a.num("nozzle_diameter"))));
++        if (a.has("filament_id")) f.set_filament_id(a.str("filament_id"));
++        json hist = json::array();
++        for (auto &r : f.get()) hist.push_back(pa_json(r));
++        json last = json::array();
++        for (auto &r : calib->GetPAResult()) last.push_back(pa_json(r));
++        json flow = json::array();
++        for (auto &r : calib->GetFlowRatioResult())
++            flow.push_back({{"tray_id", r.tray_id}, {"filament_id", r.filament_id}, {"setting_id", r.setting_id}, {"flow_ratio", r4(r.flow_ratio)},
++                            {"nozzle_diameter", r4(r.nozzle_diameter)}, {"confidence", r.confidence == 0 ? "success" : r.confidence == 1 ? "uncertain" : "failed"}});
++        json trays = json::array();
++        auto add_tray = [&](const DevAmsTray &t, const std::string &name, int tray_id) {
++            json j = {{"tray", name}, {"tray_id", tray_id}, {"loaded", t.is_exists}};
++            if (t.is_exists) {
++                j["type"] = t.get_display_filament_type();
++                j["filament_id"] = t.setting_id;
++                j["cali_idx"] = t.cali_idx;
++                j["k"] = r4(t.k);
++                j["n"] = r4(t.n);
++                if (t.cali_idx >= 0)
++                    if (const PACalibResult *r = calib->GetPaHistoryFilter().find_by_cali_idx(t.cali_idx)) j["k_profile"] = r->name;
++                if (t.cali_idx < 0) j["k_profile"] = "Default";
++            }
++            trays.push_back(j);
++        };
++        for (auto &kv : obj->GetFilaSystem()->GetVirtualTrays()) add_tray(kv.second, "Ext", atoi(kv.second.id.c_str()));
++        for (auto &ams : obj->GetFilaSystem()->GetAmsList())
++            for (auto &tr : ams.second->GetTrays()) {
++                int ams_id = atoi(ams.first.c_str()), slot = atoi(tr.first.c_str());
++                add_tray(*tr.second, std::string(1, char('A' + ams_id)) + std::to_string(slot + 1), obj->GetFilaSystem()->GetTrayIdByAmsSlotId(ams_id, slot));
++            }
++        out["printer"]         = agentdev_printer_summary(obj);
++        out["history_ready"]   = ready;
++        out["calib_version"]   = calib->GetCalibVersion();
++        out["flow_dynamics_history"] = hist;
++        out["last_auto_flow_dynamics"] = last;
++        out["last_auto_flow_rate"] = flow;
++        out["trays"]           = trays;
++        out["selected_printer_changed"] = selected_now;
++        out["notes"] = "Flow rate and max volumetric speed results are not stored on the printer: the manual wizard's result is read off the printed test "
++                       "and saved as a filament preset (calib_apply).";
++        if (!ready) out["warning"] = "The printer didn't return its history within the timeout; the list may be incomplete.";
++    });
++    return out;
++}
++
++// CalibrationWizard::save_preset (the wizard's save page for flow rate / max volumetric speed).
++bool wizard_save_preset(const std::string &old_name, const std::string &new_name0, const std::string &key, int index, float value, std::string &message)
++{
++    PresetCollection *fps = &wxGetApp().preset_bundle->filaments;
++    Preset           *preset = fps->find_preset(old_name, false, true);
++    if (!preset) { message = "the selected preset " + old_name + " is not found"; return false; }
++    Preset      temp     = *preset;
++    std::string new_name = fps->get_preset_name_by_alias(new_name0);
++    bool        exist    = false;
++    Preset     *np       = fps->find_preset(new_name);
++    if (np) {
++        if (np->is_system) { message = u8(_L("The name cannot be the same as the system preset name.")); return false; }
++        if (np != preset) { message = u8(_L("The name is the same as another existing preset name")); return false; }
++        if (np != &fps->get_edited_preset()) np = &temp;
++        exist = true;
++    } else
++        np = &temp;
++    auto *opt = np->config.option<ConfigOptionFloatsNullable>(key);
++    if (!opt) { message = "the preset has no " + key; return false; }
++    if (index < 0 || index >= int(opt->values.size())) index = 0;
++    opt->values[index] = value;
++    fps->save_current_preset(new_name, false, false, np);
++    np = fps->find_preset(new_name, false, true);
++    if (!np) { message = u8(_L("create new preset failed.")); return false; }
++    if (exist) np->sync_info = "update";
++    else {
++        np->sync_info = "create";
++        if (wxGetApp().is_user_login()) np->user_id = wxGetApp().getAgent()->get_user_id();
++    }
++    np->save_info();
++    wxGetApp().preset_bundle->update_compatible(PresetSelectCompatibleType::Never);
++    if (!exist) wxGetApp().plater()->sidebar().update_presets_from_to(Preset::Type::TYPE_FILAMENT, old_name, np->name);
++    return true;
++}
++
++AgentReply calib_apply(const AgentArgs &a)
++{
++    std::string t       = agent_lower(a.str("type"));
++    bool        dry_run = a.boolean_or("dry_run", false);
++    json        out;
++
++    if (t == "flow_rate" || t == "max_volumetric_speed") {
++        agent_gui([&]() {
++            std::string key   = t == "flow_rate" ? "filament_flow_ratio" : "filament_max_volumetric_speed";
++            if (!a.has("value")) throw AgentError("invalid_param", "`value` is required", "value");
++            float value = float(a.num("value"));
++            if (t == "flow_rate") {
++                float v = 0;
++                if (!CalibUtils::validate_input_flow_ratio(wxString::Format("%f", value), &v))
++                    throw AgentError("invalid_param", "the flow ratio must be > 0 and < 2", "value");
++            } else if (value <= 0 || value > 200)
++                throw AgentError("invalid_param", "max volumetric speed must be > 0 (mm³/s)", "value");
++            std::string name = a.str_or("name", "");
++            if (name.empty()) throw AgentError("invalid_param", "`name` (the new preset name) is required", "name");
++            if (!CalibUtils::validate_input_name(wxString::FromUTF8(name))) throw AgentError("invalid_param", "invalid preset name", "name");
++            MachineObject *obj = find_printer_opt(a);
++            Preset *base = nullptr;
++            int     index = 0;
++            if (a.has("filament_preset")) base = find_filament_preset(a.str("filament_preset"));
++            else if (obj) {
++                auto trays = printer_trays(obj);
++                const Tray &tr = pick_tray(trays, a);
++                base = wizard_filament_preset(wizard_printer_preset(obj, printer_nozzle(obj, a)), tr.filament_id);
++            }
++            if (!base) throw AgentError("invalid_param", "`filament_preset` (the preset the calibration used) is required", "filament_preset");
++            if (obj) {
++                NozzleVolumeType nvt = DevNozzle::ToNozzleVolumeType(obj->GetExtderSystem()->GetNozzleFlowType(MAIN_EXTRUDER_ID));
++                index = get_index_for_extruder_parameter(base->config, key, MAIN_EXTRUDER_ID, CalibUtils::get_extruder_type(obj, MAIN_EXTRUDER_ID), nvt);
++            }
++            auto *opt = base->config.option<ConfigOptionFloatsNullable>(key);
++            out = {{"type", t}, {"base_preset", base->name}, {"new_preset", name}, {"key", key}, {"index", index}, {"value", r4(value)},
++                   {"old_value", opt ? json(r4(opt->get_at(index))) : json(nullptr)},
++                   {"note", "Saved as a user filament preset (synced to the Bambu cloud when signed in), as the wizard's save page does."}};
++            if (dry_run) { out["dry_run"] = true; return; }
++            a.require_confirm("This creates/updates the filament preset \"" + name + "\".");
++            std::string msg;
++            if (!wizard_save_preset(base->name, name, key, index, value, msg)) throw AgentError("failed", msg, "name");
++            out["saved"] = true;
++        });
++        return out;
++    }
++    if (t != "flow_dynamics" && t != "pressure_advance")
++        throw AgentError("invalid_param", "`type` must be flow_dynamics, flow_rate or max_volumetric_speed", "type");
++
++    std::string dev_id;
++    PACalibResult r;
++    PACalibIndexInfo del;
++    bool is_delete = a.has("delete_index");
++    std::optional<Tray> sel_tray;
++    agent_gui([&]() {
++        MachineObject *obj = printer_required(a);
++        dev_id             = obj->get_dev_id();
++        float nozzle       = printer_nozzle(obj, a);
++        if (is_delete) {
++            int idx = a.int_or("delete_index", -1);
++            const PACalibResult *h = obj->GetCalib()->GetPaHistoryFilter().find_by_cali_idx(idx);
++            if (!h) throw AgentError("not_found", "no flow dynamics history entry with cali_idx " + std::to_string(idx), "delete_index", "calib_results lists them.");
++            del.tray_id = h->tray_id; del.cali_idx = h->cali_idx; del.nozzle_volume_type = h->nozzle_volume_type; del.nozzle_diameter = h->nozzle_diameter;
++            del.filament_id = h->filament_id; del.nozzle_pos_id = h->nozzle_pos_id; del.nozzle_sn = h->nozzle_sn; del.extruder_id = h->extruder_id;
++            out = {{"action", "delete"}, {"entry", pa_json(*h)}, {"mqtt", "extrusion_cali_del"}};
++            return;
++        }
++        std::string name = a.str_or("name", "");
++        if (!CalibUtils::validate_input_name(wxString::FromUTF8(name))) throw AgentError("invalid_param", "`name` is required (the K profile name)", "name");
++        if (!a.has("k")) throw AgentError("invalid_param", "`k` is required", "k");
++        float k = 0;
++        if (!CalibUtils::validate_input_k_value(wxString::Format("%f", a.num("k")), &k))
++            throw AgentError("invalid_param", "K must be within 0..2", "k");
++        std::string filament_id = a.str_or("filament_id", ""), setting_id;
++        Preset *fp = a.has("filament_preset") ? find_filament_preset(a.str("filament_preset")) : nullptr;
++        if (a.has("tray")) {
++            auto trays = printer_trays(obj);
++            sel_tray   = pick_tray(trays, a);
++            if (filament_id.empty()) filament_id = sel_tray->filament_id;
++        }
++        if (fp) { if (filament_id.empty()) filament_id = fp->filament_id; setting_id = fp->setting_id; }
++        if (filament_id.empty()) throw AgentError("invalid_param", "say which filament: `filament_id`, `filament_preset` or `tray`", "filament_id");
++        // NewCalibrationHistoryDialog::on_ok
++        r.name = name; r.k_value = k; r.n_coef = float(a.num_or("n", 0)); r.tray_id = -1; r.cali_idx = -1;
++        r.nozzle_diameter = nozzle; r.filament_id = filament_id; r.setting_id = setting_id;
++        r.extruder_id = MAIN_EXTRUDER_ID; r.nozzle_pos_id = -1;
++        r.nozzle_volume_type = DevNozzle::ToNozzleVolumeType(obj->GetExtderSystem()->GetNozzleFlowType(MAIN_EXTRUDER_ID));
++        json dup = nullptr;
++        for (auto &h : obj->GetCalib()->GetPAHistory())
++            if (h.name == r.name && h.filament_id == r.filament_id && std::abs(h.nozzle_diameter - r.nozzle_diameter) < 1e-3) dup = pa_json(h);
++        out = {{"action", "save"}, {"entry", pa_json(r)}, {"replaces", dup}, {"mqtt", "extrusion_cali_set"},
++               {"select_for_tray", sel_tray ? json(sel_tray->name) : json(nullptr)}};
++        PaHistoryFilter f = obj->GetCalib()->GetPaHistoryFilter();
++        f.set_nozzle_diameter(DevNozzle::ToNozzleDiameterType(nozzle));
++        if (obj->get_printer_series() != PrinterSeries::SERIES_X1 && dup.is_null() && f.count() >= MAX_PA_HISTORY_RESULTS_NUMS)
++            throw AgentError("history_full", "this printer holds only " + std::to_string(MAX_PA_HISTORY_RESULTS_NUMS) + " results per nozzle", "name",
++                             "Delete one first (calib_apply delete_index).");
++    });
++    if (dry_run) { out["dry_run"] = true; return out; }
++    a.require_confirm(is_delete ? "This deletes a flow dynamics result on the printer." : "This writes a flow dynamics (K) result to the printer.");
++    agent_gui([&]() {
++        MachineObject *obj = agentdev_manager().get_my_machine(dev_id);
++        if (agentdev_manager().get_selected_machine() != obj) agentdev_select_printer(obj);
++        if (is_delete) CalibUtils::delete_PA_calib_result(del);
++        else CalibUtils::set_PA_calib_result({r}, true);
++    });
++    std::this_thread::sleep_for(std::chrono::milliseconds(800));
++    fetch_pa_history(dev_id, true, 15);
++    if (sel_tray) {
++        // as the AMS filament settings' K profile choice (AMSMaterialsSetting): select the saved entry for the tray
++        agent_gui([&]() {
++            MachineObject *obj = agentdev_manager().get_my_machine(dev_id);
++            PaHistoryFilter f = obj->GetCalib()->GetPaHistoryFilter();
++            f.set_pa_profile_name(r.name).set_filament_id(r.filament_id).set_nozzle_diameter(DevNozzle::ToNozzleDiameterType(r.nozzle_diameter));
++            auto found = f.get();
++            if (found.empty()) { out["select_error"] = "the saved entry did not appear in the printer's history; select it in the AMS settings"; return; }
++            PACalibIndexInfo si;
++            si.tray_id = sel_tray->tray_id; si.ams_id = sel_tray->ams_id; si.slot_id = sel_tray->slot_id;
++            si.nozzle_diameter = obj->GetExtderSystem()->GetNozzleDiameter(0);
++            si.cali_idx = found[0].cali_idx; si.filament_id = found[0].filament_id;
++            CalibUtils::select_PA_calib_result(si);
++            out["selected_cali_idx"] = si.cali_idx;
++        });
++    }
++    out["done"] = true;
++    return out;
++}
++
++// ============================================================================ Filament Manager
++
++wgtFilaManagerCloudClient &fila_client()
++{
++    static wgtFilaManagerCloudClient c;
++    return c;
++}
++
++void require_cloud()
++{
++    NetworkAgent *agent = wxGetApp().getAgent();
++    if (!agent) throw AgentError("not_ready", "the network plugin is not loaded");
++    if (!agent->is_user_login()) throw AgentError("not_logged_in", "the Filament Manager library is in the Bambu cloud: sign in first", {}, "account_login");
++}
++
++struct CloudReply
++{
++    bool        ok = false;
++    int         code = 0;
++    std::string err;
++    json        data;
++};
++
++// Run one wgtFilaManagerCloudClient request from a worker thread and wait for its callback (GUI thread).
++CloudReply cloud_call(const std::function<void(wgtFilaManagerCloudClient::SuccessFn, wgtFilaManagerCloudClient::ErrorFn)> &f, double timeout_s = 30)
++{
++    auto st   = std::make_shared<CloudReply>();
++    auto done = std::make_shared<std::promise<void>>();
++    auto fut  = done->get_future();
++    auto once = std::make_shared<std::once_flag>();
++    agent_gui([&]() {
++        f([st, done, once](const json &d) { std::call_once(*once, [&]() { st->ok = true; st->data = d; done->set_value(); }); },
++          [st, done, once](int code, const std::string &e) { std::call_once(*once, [&]() { st->code = code; st->err = e; done->set_value(); }); });
++    });
++    if (fut.wait_for(std::chrono::milliseconds(int(timeout_s * 1000))) != std::future_status::ready)
++        throw AgentError("timeout", "the Bambu cloud didn't answer within " + std::to_string(int(timeout_s)) + " s");
++    return *st;
++}
++
++void check_reply(const CloudReply &r, const std::string &what)
++{
++    if (r.ok) return;
++    std::string msg = r.err;
++    if (msg.size() > 300) msg = msg.substr(0, 300) + "...";
++    throw AgentError("cloud_error", what + " failed (code " + std::to_string(r.code) + "): " + msg, {},
++                     r.code == 0 ? "Sign in (account_login)." : "Check the values; the plugin may not support the filament library on this account/region.");
++}
++
++json extract_list(const json &d)
++{
++    if (d.contains("hits") && d["hits"].is_array()) return d["hits"];
++    if (d.is_array()) return d;
++    if (d.contains("data")) {
++        const json &x = d["data"];
++        if (x.is_array()) return x;
++        if (x.is_object() && x.contains("hits") && x["hits"].is_array()) return x["hits"];
++    }
++    if (d.contains("filaments") && d["filaments"].is_array()) return d["filaments"];
++    return json::array();
++}
++
++// The whole cloud library (pages of 50).
++std::vector<FilamentSpool> cloud_spools(std::vector<json> *raw = nullptr)
++{
++    std::vector<FilamentSpool> out;
++    for (int off = 0, guard = 0; guard < 40; ++guard) {
++        std::map<std::string, std::string> q = {{"offset", std::to_string(off)}, {"limit", "50"}};
++        CloudReply r = cloud_call([&](auto ok, auto err) { fila_client().list_spools(q, ok, err); });
++        check_reply(r, "listing the filament library");
++        json list = extract_list(r.data);
++        for (auto &item : list) {
++            FilamentSpool s = wgtFilaManagerCloudSync::cloud_json_to_spool(item);
++            s.cloud_synced  = true;
++            out.push_back(s);
++            if (raw) raw->push_back(item);
++        }
++        long long total = r.data.is_object() ? r.data.value("total", (long long) -1) : -1;
++        off += int(list.size());
++        if (list.size() < 50 || (total >= 0 && off >= total)) break;
++    }
++    return out;
++}
++
++// The cloud returns epoch seconds as strings: RFC 3339 UTC.
++std::string iso_time(const std::string &t)
++{
++    if (t.empty() || !std::all_of(t.begin(), t.end(), ::isdigit)) return t;
++    std::time_t v = (std::time_t) std::stoll(t);
++    if (v > 100000000000LL) v /= 1000; // milliseconds
++    std::tm tm{};
++    gmtime_r(&v, &tm);
++    char buf[32];
++    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
++    return buf;
++}
++
++json spool_json(const FilamentSpool &s)
++{
++    json j;
++    j["spool_id"]   = s.spool_id;
++    j["brand"]      = s.brand;
++    j["material"]   = s.material_type;
++    j["name"]       = s.series.empty() ? s.material_type : s.series;
++    j["color"]      = s.color_code;
++    if (s.colors.size() > 1) j["colors"] = s.colors;
++    if (!s.color_name.empty()) j["color_name"] = s.color_name;
++    j["diameter_mm"] = s.diameter;
++    double total     = s.effective_total_net_weight();
++    j["total_weight_g"] = total;
++    j["remaining_g"]    = s.net_weight;
++    j["remain_pct"]     = total > 0 ? int(std::lround(100.0 * s.net_weight / total)) : s.remain_percent;
++    j["status"]         = s.status;
++    j["filament_id"]    = s.filament_id;
++    if (!s.tag_uid.empty()) j["rfid"] = s.tag_uid;
++    j["in_printer"] = s.in_printer;
++    if (s.in_printer) {
++        j["printer"] = {{"id", s.dev_id}, {"name", s.device_name}};
++        j["ams_id"]  = s.ams_id;
++        j["slot_id"] = s.slot_id;
++        std::string label = s.tray_label();
++        if (!label.empty()) j["tray"] = label;
++    }
++    if (!s.note.empty()) j["note"] = s.note;
++    j["entry"]      = s.entry_method;
++    if (!s.created_at.empty()) j["created_at"] = iso_time(s.created_at);
++    if (!s.updated_at.empty()) j["updated_at"] = iso_time(s.updated_at);
++    return j;
++}
++
++// Let the Filament Manager tab (when enabled) pick up the change, as the manager does after a push.
++void refresh_manager_tab()
++{
++    agent_gui([]() {
++        if (auto *d = wxGetApp().fila_manager_cloud_disp()) d->enqueue_pull();
++    });
++}
++
++const FilamentSpool *find_spool(const std::vector<FilamentSpool> &all, const std::string &id)
++{
++    for (auto &s : all)
++        if (s.spool_id == id) return &s;
++    return nullptr;
++}
++
++bool valid_hex(const std::string &c)
++{
++    if (c.size() != 7 && c.size() != 9) return false;
++    if (c[0] != '#') return false;
++    for (size_t i = 1; i < c.size(); ++i)
++        if (!isxdigit((unsigned char) c[i])) return false;
++    return true;
++}
++
++std::string norm_hex(std::string c, const char *param)
++{
++    if (!c.empty() && c[0] != '#') c = "#" + c;
++    boost::to_upper(c);
++    if (!valid_hex(c)) throw AgentError("invalid_param", "colour must be #RRGGBB or #RRGGBBAA", param);
++    return c;
++}
++
++AgentReply spools_list(const AgentArgs &a)
++{
++    agent_gui(require_cloud);
++    std::vector<FilamentSpool> all = cloud_spools();
++    json arr = json::array();
++    std::string st = agent_lower(a.str_or("status", "")), mat = a.str_or("material", ""), brand = a.str_or("brand", ""), pr = a.str_or("printer", ""),
++                q = agent_lower(a.str_or("query", ""));
++    agent_gui([&]() {
++        for (auto &s : all) {
++            if (!st.empty() && agent_lower(s.status) != st) continue;
++            if (!mat.empty() && !boost::iequals(s.material_type, mat)) continue;
++            if (!brand.empty() && !boost::iequals(s.brand, brand)) continue;
++            if (!pr.empty() && !(s.in_printer && (s.dev_id == pr || boost::iequals(s.device_name, pr)))) continue;
++            if (!q.empty()) {
++                std::string hay = agent_lower(s.series + " " + s.brand + " " + s.material_type + " " + s.color_name + " " + s.color_code + " " + s.note);
++                if (hay.find(q) == std::string::npos) continue;
++            }
++            arr.push_back(spool_json(s));
++        }
++    });
++    return json{{"count", arr.size()}, {"total_in_library", all.size()}, {"spools", arr}};
++}
++
++AgentReply spool_add(const AgentArgs &a)
++{
++    agent_gui(require_cloud);
++    FilamentSpool s;
++    s.brand         = a.str("brand");
++    s.material_type = a.str("material");
++    s.series        = a.str_or("name", s.material_type);
++    s.color_code    = norm_hex(a.str("color"), "color");
++    if (a.has("colors"))
++        for (auto &c : a.get("colors")) s.colors.push_back(norm_hex(c.get<std::string>(), "colors"));
++    s.color_type  = s.colors.size() > 1 ? 1 : 2;
++    s.color_name  = a.str_or("color_name", "");
++    s.filament_id = a.str_or("filament_id", "");
++    s.diameter    = float(a.num_or("diameter_mm", 1.75));
++    double total  = a.num_or("total_weight_g", 1000);
++    double remain = a.num_or("remaining_g", total);
++    if (total <= 0 || remain < 0 || remain > total) throw AgentError("invalid_param", "weights: 0 <= remaining_g <= total_weight_g", "remaining_g");
++    s.initial_weight = total;
++    s.spool_weight   = 0;
++    s.net_weight     = remain;
++    s.remain_percent = int(std::lround(100.0 * remain / total));
++    s.note           = a.str_or("note", "");
++    s.entry_method   = "manual";
++    s.status         = "active";
++
++    std::set<std::string> before;
++    for (auto &x : cloud_spools()) before.insert(x.spool_id);
++    json body = wgtFilaManagerCloudSync::spool_to_cloud_json(s);
++    CloudReply r = cloud_call([&](auto ok, auto err) { fila_client().create_spool(body, ok, err); });
++    check_reply(r, "adding the spool");
++    std::vector<FilamentSpool> after = cloud_spools();
++    refresh_manager_tab();
++    json created = json::array();
++    agent_gui([&]() {
++        for (auto &x : after)
++            if (!before.count(x.spool_id)) created.push_back(spool_json(x));
++    });
++    json out = {{"added", true}};
++    if (created.size() == 1) out["spool"] = created[0];
++    else out["new_spools"] = created;
++    return out;
++}
++
++AgentReply spool_edit(const AgentArgs &a)
++{
++    agent_gui(require_cloud);
++    std::string id = a.str("spool_id");
++    std::vector<FilamentSpool> all = cloud_spools();
++    const FilamentSpool *cur = find_spool(all, id);
++    if (!cur) throw AgentError("not_found", "no spool " + id + " in the library", "spool_id", "filament_spools_list lists them.");
++    // the manager's local patch keys (wgtFilaManagerCloudSync::spool_to_cloud_update_patch)
++    json patch = json::object();
++    if (a.has("brand")) patch["brand"] = a.str("brand");
++    if (a.has("material")) patch["material_type"] = a.str("material");
++    if (a.has("name")) patch["series"] = a.str("name");
++    if (a.has("color")) patch["color_code"] = norm_hex(a.str("color"), "color");
++    if (a.has("colors")) {
++        json c = json::array();
++        for (auto &x : a.get("colors")) c.push_back(norm_hex(x.get<std::string>(), "colors"));
++        patch["colors"]     = c;
++        patch["color_type"] = c.size() > 1 ? 1 : 2;
++    }
++    if (a.has("filament_id")) patch["setting_id"] = a.str("filament_id");
++    if (a.has("total_weight_g")) patch["total_net_weight"] = a.num("total_weight_g");
++    if (a.has("remaining_g")) patch["net_weight"] = a.num("remaining_g");
++    if (a.has("note")) patch["note"] = a.str("note");
++    if (patch.empty()) throw AgentError("invalid_param", "nothing to change", {}, "Give at least one field.");
++    json body = wgtFilaManagerCloudSync::spool_to_cloud_update_json(*cur, patch);
++    if (body.empty()) throw AgentError("invalid_param", "none of the fields is stored in the cloud library");
++    CloudReply r = cloud_call([&](auto ok, auto err) { fila_client().update_spool(id, body, ok, err); });
++    check_reply(r, "updating the spool");
++    all = cloud_spools();
++    refresh_manager_tab();
++    json out = {{"updated", true}};
++    agent_gui([&]() {
++        const FilamentSpool *now = find_spool(all, id);
++        out["spool"] = now ? spool_json(*now) : json(nullptr);
++    });
++    return out;
++}
++
++AgentReply spool_delete(const AgentArgs &a)
++{
++    agent_gui(require_cloud);
++    const json &ids = a.get("spool_ids");
++    if (!ids.is_array() || ids.empty()) throw AgentError("invalid_param", "`spool_ids` must be a non-empty array", "spool_ids");
++    std::vector<FilamentSpool> all = cloud_spools();
++    json names = json::array();
++    std::vector<std::string> v;
++    for (auto &x : ids) {
++        std::string id = x.is_string() ? x.get<std::string>() : x.dump();
++        const FilamentSpool *s = find_spool(all, id);
++        if (!s) throw AgentError("not_found", "no spool " + id + " in the library", "spool_ids", "filament_spools_list lists them.");
++        names.push_back(s->brand + " " + (s->series.empty() ? s->material_type : s->series) + " " + s->color_code + " (" + id + ")");
++        v.push_back(id);
++    }
++    a.require_confirm("This permanently deletes from the filament library: " + names.dump());
++    json body = {{"ids", v}}; // wgtFilaManagerCloudDispatcher::run_push_delete_op
++    CloudReply r = cloud_call([&](auto ok, auto err) { fila_client().batch_delete(body, ok, err); });
++    check_reply(r, "deleting the spools");
++    all = cloud_spools();
++    refresh_manager_tab();
++    json still = json::array();
++    for (auto &id : v)
++        if (find_spool(all, id)) still.push_back(id);
++    return json{{"deleted", names}, {"still_present", still}};
++}
++
++AgentReply spool_bind(const AgentArgs &a)
++{
++    agent_gui(require_cloud);
++    std::string id     = a.str("spool_id");
++    bool        unbind = a.boolean_or("unbind", false);
++    bool        dry    = a.boolean_or("dry_run", false);
++    std::vector<FilamentSpool> all = cloud_spools();
++    const FilamentSpool *cur = find_spool(all, id);
++    if (!cur) throw AgentError("not_found", "no spool " + id + " in the library", "spool_id");
++    FilamentSpool s = *cur;
++    std::string dev_id;
++    json plan;
++    agent_gui([&]() {
++        MachineObject *obj = agentdev_find_printer(a, "id");
++        dev_id             = obj->get_dev_id();
++        if (unbind) {
++            if (!s.in_printer || s.dev_id != dev_id) throw AgentError("invalid_state", "the spool is not bound to this printer", "spool_id");
++        } else {
++            if (!a.has("tray")) throw AgentError("invalid_param", "`tray` is required", "tray");
++            auto trays = printer_trays(obj);
++            const Tray &t = pick_tray(trays, a);
++            // AMSMaterialsSetting::resolve_slot
++            int ams_type = int(DevAmsType::EXT_SPOOL);
++            std::string slot = std::to_string(t.slot_id), ams_sn;
++            if (auto tray_opt = obj->get_tray(t.ams_id, t.slot_id)) {
++                ams_type = int(tray_opt->ams_type);
++                slot     = std::to_string(tray_opt->get_ams_slot_id().second);
++            }
++            auto ver = obj->get_ams_version();
++            if (auto vit = ver.find(t.ams_id); vit != ver.end()) ams_sn = vit->second.sn;
++            s.in_printer = true; s.dev_id = dev_id; s.device_name = obj->get_dev_name();
++            s.ams_id = t.ams_id; s.ams_type = ams_type; s.slot_id = slot; s.ams_sn = ams_sn;
++            s.normalize_ext_spool_mount();
++        }
++        plan = {{"spool", spool_json(*cur)}, {"action", unbind ? "unbind" : "bind"}, {"printer", dev_id},
++                {"slot", {{"ams_id", s.ams_id}, {"ams_type", s.ams_type}, {"slot_id", s.slot_id}, {"ams_sn", s.ams_sn}}},
++                {"request", "POST /my/filament/v2/slot-mappings/sync (wgtFilaManagerCloudSync::sync_slot_bindings_to_cloud)"}};
++    });
++    if (dry) { plan["dry_run"] = true; return plan; }
++    a.require_confirm("This changes the cloud library's slot binding of the spool.");
++    // the manager's own call, on a store holding just this spool
++    auto store = std::make_shared<wgtFilaManagerStore>();
++    store->add_spool(s);
++    auto sync = std::make_shared<wgtFilaManagerCloudSync>(store.get(), &fila_client());
++    auto done = std::make_shared<std::promise<void>>();
++    auto fut  = done->get_future();
++    agent_gui([&]() { sync->sync_slot_bindings_to_cloud(dev_id, {id}, !unbind, [done, store, sync]() { done->set_value(); }); });
++    if (fut.wait_for(std::chrono::seconds(30)) != std::future_status::ready) throw AgentError("timeout", "the Bambu cloud didn't answer");
++    all = cloud_spools();
++    refresh_manager_tab();
++    agent_gui([&]() {
++        const FilamentSpool *now = find_spool(all, id);
++        plan["spool_after"] = now ? spool_json(*now) : json(nullptr);
++    });
++    plan["done"] = true;
++    return plan;
++}
++
++} // namespace
++
+ void register_agent_tools_calib(AgentServer &s)
+ {
+-    (void) s;
++    agent_add_tool(s, "calib_list", calib_list);
++    // Not wrapped in agent_add_tool's modal scope: the generator step answers its dialogs itself
++    // (GeneratorDialogWatcher); the other steps open their own AgentModalScope.
++    s.add("calib_prepare", calib_prepare, AgentThread::Worker);
++    agent_add_tool(s, "calib_start", calib_start, AgentThread::Worker);
++    agent_add_tool(s, "calib_results", calib_results, AgentThread::Worker);
++    agent_add_tool(s, "calib_apply", calib_apply, AgentThread::Worker);
++    agent_add_tool(s, "filament_spools_list", spools_list, AgentThread::Worker);
++    agent_add_tool(s, "filament_spool_add", spool_add, AgentThread::Worker);
++    agent_add_tool(s, "filament_spool_edit", spool_edit, AgentThread::Worker);
++    agent_add_tool(s, "filament_spool_delete", spool_delete, AgentThread::Worker);
++    agent_add_tool(s, "filament_spool_bind", spool_bind, AgentThread::Worker);
+ }
+ 
+ }} // namespace Slic3r::GUI
+-- 
+2.54.0 (Apple Git-157)
+

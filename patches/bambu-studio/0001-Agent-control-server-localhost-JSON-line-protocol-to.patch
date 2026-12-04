@@ -1,0 +1,656 @@
+From 86691cea3f0cff499c8e19f4b1c113b8795fdbd6 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 03:48:29 +0300
+Subject: [PATCH 01/11] Agent control server: localhost JSON-line protocol,
+ tool registry, app tools; deployment target 13.3
+
+---
+ deps/CMakeLists.txt                  |   2 +-
+ src/slic3r/CMakeLists.txt            |   6 +
+ src/slic3r/GUI/AgentServer.cpp       | 279 +++++++++++++++++++++++++++
+ src/slic3r/GUI/AgentServer.hpp       | 120 ++++++++++++
+ src/slic3r/GUI/AgentServerMac.mm     |  25 +++
+ src/slic3r/GUI/AgentToolsApp.cpp     |  80 ++++++++
+ src/slic3r/GUI/AgentToolsDevice.cpp  |  11 ++
+ src/slic3r/GUI/AgentToolsProject.cpp |  11 ++
+ src/slic3r/GUI/GUI_App.cpp           |   5 +
+ 9 files changed, 538 insertions(+), 1 deletion(-)
+ create mode 100644 src/slic3r/GUI/AgentServer.cpp
+ create mode 100644 src/slic3r/GUI/AgentServer.hpp
+ create mode 100644 src/slic3r/GUI/AgentServerMac.mm
+ create mode 100644 src/slic3r/GUI/AgentToolsApp.cpp
+ create mode 100644 src/slic3r/GUI/AgentToolsDevice.cpp
+ create mode 100644 src/slic3r/GUI/AgentToolsProject.cpp
+
+diff --git a/deps/CMakeLists.txt b/deps/CMakeLists.txt
+index 2fb2282..e80fab2 100644
+--- a/deps/CMakeLists.txt
++++ b/deps/CMakeLists.txt
+@@ -174,7 +174,7 @@ if (MSVC)
+     endif ()
+ elseif (APPLE)
+     message("OS X SDK Path: ${CMAKE_OSX_SYSROOT}")
+-    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum OS X deployment version" FORCE)
++    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.3" CACHE STRING "Minimum OS X deployment version" FORCE)
+     if (CMAKE_OSX_DEPLOYMENT_TARGET)
+         set(DEP_OSX_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+         message("OS X Deployment Target: ${DEP_OSX_TARGET}")
+diff --git a/src/slic3r/CMakeLists.txt b/src/slic3r/CMakeLists.txt
+index 3283d26..6a76514 100644
+--- a/src/slic3r/CMakeLists.txt
++++ b/src/slic3r/CMakeLists.txt
+@@ -478,6 +478,11 @@ set(SLIC3R_GUI_SOURCES
+     GUI/UserManager.cpp
+     GUI/HttpServer.hpp
+     GUI/HttpServer.cpp
++    GUI/AgentServer.hpp
++    GUI/AgentServer.cpp
++    GUI/AgentToolsApp.cpp
++    GUI/AgentToolsProject.cpp
++    GUI/AgentToolsDevice.cpp
+     GUI/TicketLoginGuard.hpp
+     Config/Snapshot.cpp
+     Config/Snapshot.hpp
+@@ -824,6 +829,7 @@ if (APPLE)
+             GUI/wxMediaCtrl2.h
+             GUI/wxMediaCtrl3.h
+             GUI/WindowShadowMac.mm
++            GUI/AgentServerMac.mm
+         )
+     FIND_LIBRARY(DISKARBITRATION_LIBRARY DiskArbitration)
+ else ()
+diff --git a/src/slic3r/GUI/AgentServer.cpp b/src/slic3r/GUI/AgentServer.cpp
+new file mode 100644
+index 0000000..14bff3d
+--- /dev/null
++++ b/src/slic3r/GUI/AgentServer.cpp
+@@ -0,0 +1,279 @@
++#include "AgentServer.hpp"
++
++#include <boost/asio.hpp>
++#include <boost/filesystem.hpp>
++#include <boost/log/trivial.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <chrono>
++#include <future>
++#include <random>
++#include <sstream>
++
++#include <wx/app.h>
++#include <wx/thread.h>
++
++#include "libslic3r/libslic3r_version.h"
++
++namespace Slic3r { namespace GUI {
++
++using boost::asio::ip::tcp;
++
++// ---------------------------------------------------------------- args
++
++std::string AgentArgs::str(const char *k) const
++{
++    if (!has(k)) throw AgentError("invalid_param", std::string("`") + k + "` is required", k);
++    const json &v = j[k];
++    if (v.is_string()) return v.get<std::string>();
++    if (v.is_number() || v.is_boolean()) return v.dump();
++    throw AgentError("invalid_param", std::string("`") + k + "` must be a string", k);
++}
++
++double AgentArgs::num(const char *k) const
++{
++    if (!has(k)) throw AgentError("invalid_param", std::string("`") + k + "` is required", k);
++    const json &v = j[k];
++    if (v.is_number()) return v.get<double>();
++    if (v.is_string()) {
++        try { return std::stod(v.get<std::string>()); } catch (...) {}
++    }
++    throw AgentError("invalid_param", std::string("`") + k + "` must be a number", k);
++}
++
++bool AgentArgs::boolean_or(const char *k, bool def) const
++{
++    if (!has(k)) return def;
++    const json &v = j[k];
++    if (v.is_boolean()) return v.get<bool>();
++    if (v.is_string()) return v == "true" || v == "1";
++    if (v.is_number()) return v.get<double>() != 0;
++    throw AgentError("invalid_param", std::string("`") + k + "` must be true or false", k);
++}
++
++const json &AgentArgs::get(const char *k) const
++{
++    static const json null_json;
++    return has(k) ? j[k] : null_json;
++}
++
++void AgentArgs::require_confirm(const std::string &what) const
++{
++    if (!boolean_or("confirm", false))
++        throw AgentError("confirmation_required", what + " Pass \"confirm\": true to do it.", "confirm",
++                         "Tell the user what will happen and get their OK first.");
++}
++
++// ---------------------------------------------------------------- utils
++
++std::string agent_base64(const std::string &in)
++{
++    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    std::string out;
++    out.reserve(((in.size() + 2) / 3) * 4);
++    size_t i = 0;
++    for (; i + 2 < in.size(); i += 3) {
++        uint32_t n = (uint8_t(in[i]) << 16) | (uint8_t(in[i + 1]) << 8) | uint8_t(in[i + 2]);
++        out += tbl[(n >> 18) & 63]; out += tbl[(n >> 12) & 63]; out += tbl[(n >> 6) & 63]; out += tbl[n & 63];
++    }
++    if (i + 1 == in.size()) {
++        uint32_t n = uint8_t(in[i]) << 16;
++        out += tbl[(n >> 18) & 63]; out += tbl[(n >> 12) & 63]; out += "==";
++    } else if (i + 2 == in.size()) {
++        uint32_t n = (uint8_t(in[i]) << 16) | (uint8_t(in[i + 1]) << 8);
++        out += tbl[(n >> 18) & 63]; out += tbl[(n >> 12) & 63]; out += tbl[(n >> 6) & 63]; out += '=';
++    }
++    return out;
++}
++
++static boost::filesystem::path agent_data_dir()
++{
++    const char *override_dir = std::getenv("BAMBU_AGENT_DATA");
++    boost::filesystem::path p;
++    if (override_dir && *override_dir)
++        p = override_dir;
++    else {
++        const char *home = std::getenv("HOME");
++        p = boost::filesystem::path(home ? home : ".") / "Library" / "Application Support" / "BambuAgentStudio";
++    }
++    boost::system::error_code ec;
++    boost::filesystem::create_directories(p, ec);
++    return p;
++}
++
++// ---------------------------------------------------------------- server
++
++struct AgentServer::Impl
++{
++    boost::asio::io_context ioc;
++    std::unique_ptr<tcp::acceptor> acceptor;
++};
++
++AgentServer &AgentServer::get()
++{
++    static AgentServer s;
++    return s;
++}
++
++void AgentServer::add(const std::string &name, AgentHandler handler, AgentThread thread)
++{
++    m_tools[name] = Entry{std::move(handler), thread};
++}
++
++std::vector<std::string> AgentServer::tool_names() const
++{
++    std::vector<std::string> v;
++    for (auto &kv : m_tools) v.push_back(kv.first);
++    return v;
++}
++
++void AgentServer::run_on_gui(const std::function<void()> &f)
++{
++    if (wxIsMainThread()) {
++        f();
++        return;
++    }
++    auto done = std::make_shared<std::promise<void>>();
++    auto fut  = done->get_future();
++    std::exception_ptr err;
++    wxTheApp->CallAfter([&f, done, &err]() {
++        try { f(); } catch (...) { err = std::current_exception(); }
++        done->set_value();
++    });
++    fut.wait();
++    if (err) std::rethrow_exception(err);
++}
++
++json AgentServer::call(const std::string &tool, const json &args, std::vector<AgentImage> *images)
++{
++    auto it = m_tools.find(tool);
++    if (it == m_tools.end()) throw AgentError("unknown_tool", "the app has no tool `" + tool + "`");
++    AgentReply reply;
++    AgentArgs  a(args);
++    if (it->second.thread == AgentThread::Gui)
++        run_on_gui([&]() { reply = it->second.handler(a); });
++    else
++        reply = it->second.handler(a);
++    if (images)
++        for (auto &img : reply.images) images->push_back(img);
++    return reply.value;
++}
++
++void AgentServer::start()
++{
++    if (m_running.exchange(true)) return;
++    try {
++        m_impl = std::make_shared<Impl>();
++        m_impl->acceptor = std::make_unique<tcp::acceptor>(m_impl->ioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
++        m_port = m_impl->acceptor->local_endpoint().port();
++
++        std::random_device rd;
++        std::ostringstream tok;
++        for (int i = 0; i < 32; ++i) tok << std::hex << (rd() % 16);
++        m_token = tok.str();
++
++        json info = {{"port", m_port}, {"token", m_token}, {"pid", (int) getpid()}, {"kind", "bambu-studio"}, {"version", SLIC3R_VERSION}};
++        auto path = agent_data_dir() / "live.json";
++        {
++            boost::nowide::ofstream f(path.string(), std::ios::trunc);
++            f << info.dump(2);
++        }
++        boost::filesystem::permissions(path, boost::filesystem::owner_read | boost::filesystem::owner_write);
++        BOOST_LOG_TRIVIAL(info) << "agent server listening on 127.0.0.1:" << m_port << " (" << m_tools.size() << " tools)";
++        m_thread = std::thread([this]() { accept_loop(); });
++        m_thread.detach();
++    } catch (const std::exception &e) {
++        BOOST_LOG_TRIVIAL(error) << "agent server failed to start: " << e.what();
++        m_running = false;
++    }
++}
++
++void AgentServer::stop()
++{
++    if (!m_running.exchange(false)) return;
++    auto path = agent_data_dir() / "live.json";
++    try {
++        boost::nowide::ifstream f(path.string());
++        json info = json::parse(f, nullptr, false);
++        if (info.is_object() && info.value("pid", 0) == (int) getpid()) {
++            f.close();
++            boost::filesystem::remove(path);
++        }
++    } catch (...) {}
++    try { if (m_impl && m_impl->acceptor) m_impl->acceptor->close(); } catch (...) {}
++}
++
++void AgentServer::accept_loop()
++{
++    while (m_running) {
++        auto sock = std::make_shared<tcp::socket>(m_impl->ioc);
++        boost::system::error_code ec;
++        m_impl->acceptor->accept(*sock, ec);
++        if (ec) {
++            if (!m_running) return;
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            continue;
++        }
++        std::thread([this, sock]() { serve_connection(sock.get()); (void) sock; }).detach();
++    }
++}
++
++static json error_json(const AgentError &e)
++{
++    json j = {{"error", e.code}, {"message", e.message}};
++    if (!e.param.empty()) j["param"] = e.param;
++    if (!e.hint.empty()) j["hint"] = e.hint;
++    return j;
++}
++
++void AgentServer::serve_connection(void *raw)
++{
++    tcp::socket &sock = *static_cast<tcp::socket *>(raw);
++    boost::asio::streambuf buf;
++    for (;;) {
++        boost::system::error_code ec;
++        boost::asio::read_until(sock, buf, '\n', ec);
++        if (ec) return;
++        std::istream is(&buf);
++        std::string line;
++        std::getline(is, line);
++        if (line.empty()) continue;
++
++        json reply;
++        json req = json::parse(line, nullptr, false);
++        if (!req.is_object()) {
++            reply = {{"err", {{"error", "parse_error"}, {"message", "the request is not a JSON object"}}}};
++        } else if (req.value("token", std::string()) != m_token) {
++            reply = {{"err", {{"error", "unauthorized"}, {"message", "bad token"}}}};
++        } else {
++            std::string tool = req.value("tool", std::string());
++            json        args = req.contains("args") ? req["args"] : json::object();
++            std::vector<AgentImage> images;
++            try {
++                json v = call(tool, args, &images);
++                json imgs = json::array();
++                for (auto &i : images) imgs.push_back({{"mime", i.mime}, {"b64", agent_base64(i.bytes)}});
++                reply = {{"ok", v}, {"images", imgs}};
++            } catch (const AgentError &e) {
++                reply = {{"err", error_json(e)}};
++            } catch (const std::exception &e) {
++                reply = {{"err", {{"error", "failed"}, {"message", e.what()}}}};
++            } catch (...) {
++                reply = {{"err", {{"error", "failed"}, {"message", "unknown error"}}}};
++            }
++        }
++        std::string out = reply.dump() + "\n";
++        boost::asio::write(sock, boost::asio::buffer(out), ec);
++        if (ec) return;
++    }
++}
++
++void start_agent_server()
++{
++    auto &s = AgentServer::get();
++    register_agent_tools_app(s);
++    register_agent_tools_project(s);
++    register_agent_tools_device(s);
++    s.start();
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentServer.hpp b/src/slic3r/GUI/AgentServer.hpp
+new file mode 100644
+index 0000000..016e350
+--- /dev/null
++++ b/src/slic3r/GUI/AgentServer.hpp
+@@ -0,0 +1,120 @@
++// Agent control server: every function of the app, callable by the `bambu` CLI and
++// MCP server (and any local program) over a localhost socket.
++//
++// Protocol: one JSON object per line.
++//   request : {"token": "...", "tool": "project_import", "args": {...}}
++//   reply   : {"ok": <json>, "images": [{"mime": "image/png", "b64": "..."}]}
++//          or {"err": {"error": "code", "message": "...", "param": "...", "hint": "..."}}
++// Discovery: ~/Library/Application Support/BambuAgentStudio/live.json
++//   {"port": N, "token": "...", "pid": N, "kind": "bambu-studio", "version": "..."}
++#ifndef slic3r_GUI_AgentServer_hpp_
++#define slic3r_GUI_AgentServer_hpp_
++
++#include <functional>
++#include <map>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++#include <atomic>
++
++#include "nlohmann/json.hpp"
++
++namespace Slic3r { namespace GUI {
++
++using json = nlohmann::json;
++
++// An error reported to the agent.
++struct AgentError : public std::exception
++{
++    std::string code, message, param, hint;
++    AgentError(std::string code, std::string message, std::string param = {}, std::string hint = {})
++        : code(std::move(code)), message(std::move(message)), param(std::move(param)), hint(std::move(hint)) {}
++    const char *what() const noexcept override { return message.c_str(); }
++};
++
++struct AgentImage
++{
++    std::string mime; // "image/png" / "image/jpeg"
++    std::string bytes;
++};
++
++struct AgentReply
++{
++    json                    value = json::object();
++    std::vector<AgentImage> images;
++    AgentReply() = default;
++    AgentReply(json v) : value(std::move(v)) {}
++};
++
++// Typed access to arguments with errors naming the field.
++struct AgentArgs
++{
++    const json &j;
++    explicit AgentArgs(const json &j) : j(j) {}
++    bool               has(const char *k) const { return j.is_object() && j.contains(k) && !j[k].is_null(); }
++    std::string        str(const char *k) const;
++    std::string        str_or(const char *k, const std::string &def) const { return has(k) ? str(k) : def; }
++    double             num(const char *k) const;
++    double             num_or(const char *k, double def) const { return has(k) ? num(k) : def; }
++    int                int_or(const char *k, int def) const { return has(k) ? int(num(k)) : def; }
++    bool               boolean_or(const char *k, bool def) const;
++    const json        &get(const char *k) const;
++    void               require_confirm(const std::string &what) const;
++};
++
++using AgentHandler = std::function<AgentReply(const AgentArgs &)>;
++
++enum class AgentThread {
++    Gui,       // runs on the wx main thread (most tools: they touch the UI / model)
++    Worker,    // runs on the connection's thread (long waits, polling, network)
++};
++
++class AgentServer
++{
++public:
++    static AgentServer &get();
++
++    // Register a tool. Called by the AgentTools*.cpp files at startup.
++    void add(const std::string &name, AgentHandler handler, AgentThread thread = AgentThread::Gui);
++
++    // Start listening and write the discovery file. Idempotent.
++    void start();
++    void stop();
++
++    // Run a tool (from any thread): dispatches to the GUI thread when needed.
++    json call(const std::string &tool, const json &args, std::vector<AgentImage> *images = nullptr);
++
++    // Run `f` on the GUI thread and wait for it (helper for Worker tools).
++    static void run_on_gui(const std::function<void()> &f);
++
++    std::vector<std::string> tool_names() const;
++
++private:
++    AgentServer() = default;
++    void accept_loop();
++    void serve_connection(void *socket);
++
++    struct Entry { AgentHandler handler; AgentThread thread; };
++    std::map<std::string, Entry> m_tools;
++    std::string                  m_token;
++    int                          m_port = 0;
++    std::atomic<bool>            m_running{false};
++    std::thread                  m_thread;
++    struct Impl;
++    std::shared_ptr<Impl>        m_impl;
++};
++
++// Registration functions (one per AgentTools*.cpp).
++void register_agent_tools_app(AgentServer &s);
++void register_agent_tools_project(AgentServer &s);
++void register_agent_tools_device(AgentServer &s);
++
++// Start the server with every tool registered. Called from GUI_App::post_init().
++void start_agent_server();
++
++std::string agent_base64(const std::string &bytes);
++
++}} // namespace Slic3r::GUI
++
++#endif
+diff --git a/src/slic3r/GUI/AgentServerMac.mm b/src/slic3r/GUI/AgentServerMac.mm
+new file mode 100644
+index 0000000..ca3d6fc
+--- /dev/null
++++ b/src/slic3r/GUI/AgentServerMac.mm
+@@ -0,0 +1,25 @@
++#import <Cocoa/Cocoa.h>
++#include <wx/window.h>
++
++namespace Slic3r { namespace GUI {
++
++// The CoreGraphics window number of a wx top-level window (for screenshots).
++long agent_window_number(wxWindow *w)
++{
++    if (!w) return 0;
++    NSView *view = (NSView *) w->GetHandle();
++    if (!view || ![view window]) return 0;
++    return (long) [[view window] windowNumber];
++}
++
++void agent_raise_window(wxWindow *w)
++{
++    if (!w) return;
++    NSView *view = (NSView *) w->GetHandle();
++    if (view && [view window]) {
++        [NSApp activateIgnoringOtherApps:YES];
++        [[view window] makeKeyAndOrderFront:nil];
++    }
++}
++
++}}
+diff --git a/src/slic3r/GUI/AgentToolsApp.cpp b/src/slic3r/GUI/AgentToolsApp.cpp
+new file mode 100644
+index 0000000..6a9383f
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsApp.cpp
+@@ -0,0 +1,80 @@
++// App-level agent tools: app_info, ui_tab, ui_raise, app_notify.
++#include "AgentServer.hpp"
++
++#include "GUI_App.hpp"
++#include "MainFrame.hpp"
++#include "Plater.hpp"
++#include "Notebook.hpp"
++#include "slic3r/Utils/NetworkAgent.hpp"
++#include "libslic3r/libslic3r_version.h"
++
++namespace Slic3r { namespace GUI {
++
++long agent_window_number(wxWindow *w);
++void agent_raise_window(wxWindow *w);
++
++static const char *tab_name(int sel)
++{
++    switch (sel) {
++    case MainFrame::tpHome: return "home";
++    case MainFrame::tp3DEditor: return "prepare";
++    case MainFrame::tpPreview: return "preview";
++    case MainFrame::tpMonitor: return "device";
++    case MainFrame::tpMultiDevice: return "multi_device";
++    case MainFrame::tpProject: return "project";
++    case MainFrame::tpCalibration: return "calibration";
++    default: return "other";
++    }
++}
++
++static int tab_index(const std::string &s)
++{
++    if (s == "home") return MainFrame::tpHome;
++    if (s == "prepare") return MainFrame::tp3DEditor;
++    if (s == "preview") return MainFrame::tpPreview;
++    if (s == "device") return MainFrame::tpMonitor;
++    if (s == "multi_device") return MainFrame::tpMultiDevice;
++    if (s == "project") return MainFrame::tpProject;
++    if (s == "calibration") return MainFrame::tpCalibration;
++    throw AgentError("invalid_param", "`tab` must be home, prepare, preview, device, project or calibration", "tab");
++}
++
++void register_agent_tools_app(AgentServer &s)
++{
++    s.add("app_info", [](const AgentArgs &) -> AgentReply {
++        auto &app = wxGetApp();
++        json  j;
++        j["version"]       = SLIC3R_VERSION;
++        j["pid"]           = (int) getpid();
++        j["window_number"] = app.mainframe ? agent_window_number(app.mainframe) : 0;
++        j["tab"]           = app.mainframe && app.mainframe->m_tabpanel ? tab_name(app.mainframe->m_tabpanel->GetSelection()) : "none";
++        NetworkAgent *agent = app.getAgent();
++        j["network_plugin_loaded"] = agent != nullptr;
++        bool logged_in = agent && agent->is_user_login();
++        j["logged_in"] = logged_in;
++        if (logged_in) {
++            j["user_id"]   = agent->get_user_id();
++            j["user_name"] = agent->get_user_name();
++        }
++        if (app.plater()) {
++            j["project_name"]   = into_u8(app.plater()->get_project_name());
++            j["project_path"]   = into_u8(app.plater()->get_project_filename(".3mf"));
++            j["unsaved_changes"] = app.plater()->is_project_dirty();
++        }
++        j["tools"] = AgentServer::get().tool_names();
++        return j;
++    });
++
++    s.add("ui_tab", [](const AgentArgs &a) -> AgentReply {
++        int idx = tab_index(a.str("tab"));
++        wxGetApp().mainframe->select_tab(size_t(idx));
++        return json{{"tab", a.str("tab")}};
++    });
++
++    s.add("ui_raise", [](const AgentArgs &) -> AgentReply {
++        agent_raise_window(wxGetApp().mainframe);
++        return json{{"ok", true}};
++    });
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsDevice.cpp b/src/slic3r/GUI/AgentToolsDevice.cpp
+new file mode 100644
+index 0000000..dce1d58
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsDevice.cpp
+@@ -0,0 +1,11 @@
++// Agent tools: device (see AgentServer.hpp for the protocol).
++#include "AgentServer.hpp"
++
++namespace Slic3r { namespace GUI {
++
++void register_agent_tools_device(AgentServer &s)
++{
++    (void) s;
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsProject.cpp b/src/slic3r/GUI/AgentToolsProject.cpp
+new file mode 100644
+index 0000000..dd33d39
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsProject.cpp
+@@ -0,0 +1,11 @@
++// Agent tools: project (see AgentServer.hpp for the protocol).
++#include "AgentServer.hpp"
++
++namespace Slic3r { namespace GUI {
++
++void register_agent_tools_project(AgentServer &s)
++{
++    (void) s;
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/GUI_App.cpp b/src/slic3r/GUI/GUI_App.cpp
+index a1e1beb..bc4f1dc 100644
+--- a/src/slic3r/GUI/GUI_App.cpp
++++ b/src/slic3r/GUI/GUI_App.cpp
+@@ -124,6 +124,7 @@
+ #include "KBShortcutsDialog.hpp"
+ #include "DownloadProgressDialog.hpp"
+ #include "HttpServer.hpp"
++#include "AgentServer.hpp"
+ 
+ #include "BitmapCache.hpp"
+ #include "Notebook.hpp"
+@@ -1331,6 +1332,9 @@ void GUI_App::post_init()
+     if (! this->initialized())
+         throw Slic3r::RuntimeError("Calling post_init() while not yet initialized");
+ 
++    // Agent control server (bambu CLI / MCP): see AgentServer.hpp.
++    start_agent_server();
++
+     if (app_config->get("sync_user_preset") == "true") {
+         if (m_agent) { start_sync_user_preset(); }
+         BOOST_LOG_TRIVIAL(info) << "sync_user_preset: true";
+@@ -3063,6 +3067,7 @@ bool GUI_App::OnInit()
+ 
+ int GUI_App::OnExit()
+ {
++    AgentServer::get().stop();
+ #ifdef __APPLE__
+     UnRegisterMacPowerCallBack();
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

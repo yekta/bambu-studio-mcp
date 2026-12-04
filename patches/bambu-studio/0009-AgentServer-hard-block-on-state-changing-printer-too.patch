@@ -1,0 +1,94 @@
+From 96d33eac02782eebdfdfdbe6ae22799ead846075 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 13:00:39 +0300
+Subject: [PATCH 09/11] AgentServer: hard block on state-changing printer tools
+ for protected printers (and require an explicit printer)
+
+---
+ src/slic3r/GUI/AgentServer.cpp | 56 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+diff --git a/src/slic3r/GUI/AgentServer.cpp b/src/slic3r/GUI/AgentServer.cpp
+index 6b17ad4..9691113 100644
+--- a/src/slic3r/GUI/AgentServer.cpp
++++ b/src/slic3r/GUI/AgentServer.cpp
+@@ -8,6 +8,8 @@
+ #include <future>
+ #include <random>
+ #include <sstream>
++#include <set>
++#include <cctype>
+ 
+ #include <wx/app.h>
+ #include <wx/thread.h>
+@@ -100,6 +102,59 @@ static boost::filesystem::path agent_data_dir()
+     return p;
+ }
+ 
++
++// ---------------------------------------------------------------- protected printers
++// Printers no state-changing tool may touch, from protected_printers.json in the agent data dir
++// and always in the user's main one. Checked here so nothing that talks to this server directly
++// can bypass it.
++static std::vector<std::pair<std::string, std::string>> agent_protected_printers()
++{
++    std::vector<boost::filesystem::path> paths{agent_data_dir() / "protected_printers.json"};
++    if (const char *home = std::getenv("HOME"))
++        paths.push_back(boost::filesystem::path(home) / "Library" / "Application Support" / "BambuAgentStudio" / "protected_printers.json");
++    std::vector<std::pair<std::string, std::string>> out;
++    for (auto &p : paths) {
++        boost::nowide::ifstream f(p.string());
++        if (!f) continue;
++        json j = json::parse(f, nullptr, false);
++        if (!j.is_object() || !j.contains("protected") || !j["protected"].is_array()) continue;
++        for (auto &e : j["protected"]) out.emplace_back(e.value("serial", std::string()), e.value("name", std::string()));
++    }
++    return out;
++}
++
++static bool agent_changes_printer(const std::string &tool)
++{
++    static const std::set<std::string> reads{"printer_list", "printer_status", "printer_files", "printer_camera", "printer_select",
++                                            "print_job_status", "print_history", "calib_list", "calib_results"};
++    bool family = tool.rfind("printer_", 0) == 0 || tool.rfind("print_", 0) == 0 || tool.rfind("calib_", 0) == 0;
++    return family && reads.count(tool) == 0;
++}
++
++static std::string agent_lower_ascii(std::string s)
++{
++    for (auto &c : s) c = char(std::tolower((unsigned char) c));
++    return s;
++}
++
++static void agent_guard_printer(const std::string &tool, const json &args)
++{
++    if (!agent_changes_printer(tool)) return;
++    std::string target;
++    if (args.is_object()) {
++        if (args.contains("id") && args["id"].is_string()) target = args["id"].get<std::string>();
++        else if (args.contains("printer") && args["printer"].is_string()) target = args["printer"].get<std::string>();
++    }
++    if (target.empty())
++        throw AgentError("printer_required", tool + " changes a printer's state, so it must name the printer explicitly", "id",
++                         "Pass the printer's id (serial) from printer_list.");
++    std::string t = agent_lower_ascii(target);
++    for (auto &p : agent_protected_printers())
++        if ((!p.first.empty() && t == agent_lower_ascii(p.first)) || (!p.second.empty() && t == agent_lower_ascii(p.second)))
++            throw AgentError("protected_printer", target + " is protected: no tool may change its state", "id",
++                             "The user has forbidden any command to this printer. Use another printer.");
++}
++
+ // ---------------------------------------------------------------- server
+ 
+ struct AgentServer::Impl
+@@ -147,6 +202,7 @@ json AgentServer::call(const std::string &tool, const json &args, std::vector<Ag
+ {
+     auto it = m_tools.find(tool);
+     if (it == m_tools.end()) throw AgentError("unknown_tool", "the app has no tool `" + tool + "`");
++    agent_guard_printer(tool, args);
+     AgentReply reply;
+     AgentArgs  a(args);
+     if (it->second.thread == AgentThread::Gui)
+-- 
+2.54.0 (Apple Git-157)
+

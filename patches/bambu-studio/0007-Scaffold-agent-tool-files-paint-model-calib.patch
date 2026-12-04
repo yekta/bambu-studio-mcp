@@ -1,0 +1,113 @@
+From cbc5c8242c31e7aa52815989e54d52f944b94431 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 12:39:24 +0300
+Subject: [PATCH 07/11] Scaffold agent tool files: paint, model, calib
+
+---
+ src/slic3r/CMakeLists.txt            |  3 +++
+ src/slic3r/GUI/AgentToolsCalib.cpp   | 11 +++++++++++
+ src/slic3r/GUI/AgentToolsCommon.hpp  |  3 +++
+ src/slic3r/GUI/AgentToolsModel.cpp   | 11 +++++++++++
+ src/slic3r/GUI/AgentToolsPaint.cpp   | 11 +++++++++++
+ src/slic3r/GUI/AgentToolsProject.cpp |  3 +++
+ 6 files changed, 42 insertions(+)
+ create mode 100644 src/slic3r/GUI/AgentToolsCalib.cpp
+ create mode 100644 src/slic3r/GUI/AgentToolsModel.cpp
+ create mode 100644 src/slic3r/GUI/AgentToolsPaint.cpp
+
+diff --git a/src/slic3r/CMakeLists.txt b/src/slic3r/CMakeLists.txt
+index cf3bf5a..6950a2c 100644
+--- a/src/slic3r/CMakeLists.txt
++++ b/src/slic3r/CMakeLists.txt
+@@ -486,6 +486,9 @@ set(SLIC3R_GUI_SOURCES
+     GUI/AgentToolsPrepare.cpp
+     GUI/AgentToolsPresets.cpp
+     GUI/AgentToolsSlice.cpp
++    GUI/AgentToolsPaint.cpp
++    GUI/AgentToolsModel.cpp
++    GUI/AgentToolsCalib.cpp
+     GUI/AgentToolsDevice.cpp
+     GUI/AgentToolsDevice.hpp
+     GUI/AgentToolsPrint.cpp
+diff --git a/src/slic3r/GUI/AgentToolsCalib.cpp b/src/slic3r/GUI/AgentToolsCalib.cpp
+new file mode 100644
+index 0000000..25c98ad
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsCalib.cpp
+@@ -0,0 +1,11 @@
++// Agent tools: calib (see AgentServer.hpp / AgentToolsCommon.hpp). Owned by one engineer; keep it compiling.
++#include "AgentToolsCommon.hpp"
++
++namespace Slic3r { namespace GUI {
++
++void register_agent_tools_calib(AgentServer &s)
++{
++    (void) s;
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsCommon.hpp b/src/slic3r/GUI/AgentToolsCommon.hpp
+index 39594ae..9005f51 100644
+--- a/src/slic3r/GUI/AgentToolsCommon.hpp
++++ b/src/slic3r/GUI/AgentToolsCommon.hpp
+@@ -82,6 +82,9 @@ std::string agent_lower(std::string s);
+ void register_agent_tools_prepare(AgentServer &s);
+ void register_agent_tools_presets(AgentServer &s);
+ void register_agent_tools_slice(AgentServer &s);
++void register_agent_tools_paint(AgentServer &s);
++void register_agent_tools_model(AgentServer &s);
++void register_agent_tools_calib(AgentServer &s);
+ 
+ }} // namespace Slic3r::GUI
+ 
+diff --git a/src/slic3r/GUI/AgentToolsModel.cpp b/src/slic3r/GUI/AgentToolsModel.cpp
+new file mode 100644
+index 0000000..f6e8b23
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsModel.cpp
+@@ -0,0 +1,11 @@
++// Agent tools: model (see AgentServer.hpp / AgentToolsCommon.hpp). Owned by one engineer; keep it compiling.
++#include "AgentToolsCommon.hpp"
++
++namespace Slic3r { namespace GUI {
++
++void register_agent_tools_model(AgentServer &s)
++{
++    (void) s;
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsPaint.cpp b/src/slic3r/GUI/AgentToolsPaint.cpp
+new file mode 100644
+index 0000000..b900f0b
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsPaint.cpp
+@@ -0,0 +1,11 @@
++// Agent tools: paint (see AgentServer.hpp / AgentToolsCommon.hpp). Owned by one engineer; keep it compiling.
++#include "AgentToolsCommon.hpp"
++
++namespace Slic3r { namespace GUI {
++
++void register_agent_tools_paint(AgentServer &s)
++{
++    (void) s;
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsProject.cpp b/src/slic3r/GUI/AgentToolsProject.cpp
+index 1b7914d..09d2cb3 100644
+--- a/src/slic3r/GUI/AgentToolsProject.cpp
++++ b/src/slic3r/GUI/AgentToolsProject.cpp
+@@ -194,6 +194,9 @@ void register_agent_tools_project(AgentServer &s)
+     register_agent_tools_prepare(s);
+     register_agent_tools_presets(s);
+     register_agent_tools_slice(s);
++    register_agent_tools_paint(s);
++    register_agent_tools_model(s);
++    register_agent_tools_calib(s);
+ }
+ 
+ }} // namespace Slic3r::GUI
+-- 
+2.54.0 (Apple Git-157)
+

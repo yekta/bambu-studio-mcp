@@ -1,0 +1,926 @@
+From 8c03ce413dd6fabe8d8e2b67425ff0ecd94eef11 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 12:55:23 +0300
+Subject: [PATCH 08/11] Agent tools: object_paint (support/seam/color/fuzzy
+ skin by region), paint_clear/info, variable layer height
+ (adaptive/smooth/reset/info), height range modifiers
+
+---
+ src/slic3r/GUI/AgentToolsPaint.cpp | 898 ++++++++++++++++++++++++++++-
+ 1 file changed, 896 insertions(+), 2 deletions(-)
+
+diff --git a/src/slic3r/GUI/AgentToolsPaint.cpp b/src/slic3r/GUI/AgentToolsPaint.cpp
+index b900f0b..94598a2 100644
+--- a/src/slic3r/GUI/AgentToolsPaint.cpp
++++ b/src/slic3r/GUI/AgentToolsPaint.cpp
+@@ -1,11 +1,905 @@
+-// Agent tools: paint (see AgentServer.hpp / AgentToolsCommon.hpp). Owned by one engineer; keep it compiling.
++// Agent tools: surface painting (support / seam / color / fuzzy skin), variable layer height and
++// height range modifiers. See docs/AGENT_TOOLS.md and AgentToolsCommon.hpp.
++//
++// Agents can't drag a brush, so painting is semantic: a region (box, sphere, z range, overhang
++// angle, facing direction, everything) is painted onto the same per-volume TriangleSelector data the
++// painting gizmos write (ModelVolume::supported_facets / seam_facets / mmu_segmentation_facets /
++// fuzzy_skin_facets), followed by the same updates the gizmos make (undo snapshot, object list info
++// items, plate update, background process).
+ #include "AgentToolsCommon.hpp"
+ 
++#include <algorithm>
++#include <cmath>
++#include <sstream>
++
++#include <boost/algorithm/string.hpp>
++
++#include "GUI.hpp"
++#include "GUI_App.hpp"
++#include "GUI_ObjectList.hpp"
++#include "GUI_Factories.hpp"
++#include "ObjectDataViewModel.hpp"
++#include "GLCanvas3D.hpp"
++#include "Plater.hpp"
++#include "PartPlate.hpp"
++#include "Gizmos/GLGizmosManager.hpp"
++#include "libslic3r/Model.hpp"
++#include "libslic3r/Print.hpp"
++#include "libslic3r/PrintConfig.hpp"
++#include "libslic3r/PresetBundle.hpp"
++#include "libslic3r/Slicing.hpp"
++#include "libslic3r/TriangleMesh.hpp"
++#include "libslic3r/TriangleSelector.hpp"
++#include "slic3r/Utils/UndoRedo.hpp"
++
+ namespace Slic3r { namespace GUI {
+ 
++namespace {
++
++double rnd(double x, int digits = 3)
++{
++    double m = std::pow(10.0, digits);
++    double y = std::round(x * m) / m;
++    return y == 0 ? 0.0 : y;
++}
++
++// A length for messages: "10", "0.08", "20.5".
++std::string fmt_mm(double x)
++{
++    std::ostringstream ss;
++    ss << rnd(x);
++    return ss.str();
++}
++
++Vec3d vec3_arg(const json &j, const char *name)
++{
++    if (!j.is_array() || j.size() != 3 || !j[0].is_number() || !j[1].is_number() || !j[2].is_number())
++        throw AgentError("invalid_param", std::string("`") + name + "` must be [x, y, z] (numbers)", name);
++    return Vec3d(j[0].get<double>(), j[1].get<double>(), j[2].get<double>());
++}
++
++double num_arg(const json &j, const char *name)
++{
++    if (!j.is_number()) throw AgentError("invalid_param", std::string("`") + name + "` must be a number", name);
++    return j.get<double>();
++}
++
++// ================================================================== painting
++
++enum class PaintKind { SupportEnforce, SupportBlock, SeamEnforce, SeamBlock, Color, FuzzySkin };
++
++struct PaintKindInfo
++{
++    PaintKind                     kind;
++    const char                   *name;
++    FacetsAnnotation ModelVolume::*layer;
++    EnforcerBlockerType           state; // for color: replaced by the slot
++    const char                   *snapshot; // undo name
++};
++
++const std::vector<PaintKindInfo> &paint_kinds()
++{
++    static const std::vector<PaintKindInfo> k = {
++        {PaintKind::SupportEnforce, "support_enforce", &ModelVolume::supported_facets, EnforcerBlockerType::ENFORCER, "Enforce supports"},
++        {PaintKind::SupportBlock, "support_block", &ModelVolume::supported_facets, EnforcerBlockerType::BLOCKER, "Block supports"},
++        {PaintKind::SeamEnforce, "seam_enforce", &ModelVolume::seam_facets, EnforcerBlockerType::ENFORCER, "Enforce seam"},
++        {PaintKind::SeamBlock, "seam_block", &ModelVolume::seam_facets, EnforcerBlockerType::BLOCKER, "Block seam"},
++        {PaintKind::Color, "color", &ModelVolume::mmu_segmentation_facets, EnforcerBlockerType::Extruder1, "Color painting"},
++        {PaintKind::FuzzySkin, "fuzzy_skin", &ModelVolume::fuzzy_skin_facets, EnforcerBlockerType::FUZZY_SKIN, "Fuzzy skin painting"},
++    };
++    return k;
++}
++
++const PaintKindInfo &paint_kind_arg(const std::string &s, const char *param)
++{
++    std::string k = agent_lower(s);
++    for (const PaintKindInfo &i : paint_kinds())
++        if (k == i.name) return i;
++    throw AgentError("invalid_param", "unknown kind " + s, param, "Kinds: support_enforce, support_block, seam_enforce, seam_block, color, fuzzy_skin.");
++}
++
++// The painting gizmo of a paint layer (its open state holds its own copy of the paint).
++bool is_painter_gizmo(GLGizmosManager::EType t)
++{
++    return t == GLGizmosManager::FdmSupports || t == GLGizmosManager::Seam || t == GLGizmosManager::MmuSegmentation ||
++           t == GLGizmosManager::FuzzySkin;
++}
++
++// Close an open painting gizmo first (as the object list's "remove painting" does): it keeps its own
++// selectors and would write them back over ours.
++bool close_painter_gizmo(Plater &p)
++{
++    GLGizmosManager &gm = p.canvas3D()->get_gizmos_manager();
++    if (is_painter_gizmo(gm.get_current_type())) {
++        gm.reset_all_states();
++        return true;
++    }
++    return false;
++}
++
++// A region in plate coordinates, converted to world coordinates. Several criteria = their intersection.
++struct PaintRegion
++{
++    bool   all = false;
++    bool   has_box = false, has_sphere = false, has_z = false, has_overhang = false, has_normal = false;
++    Vec3d  box_min, box_max;
++    Vec3d  center;
++    double radius = 0;
++    double z_lo = 0, z_hi = 0;
++    double overhang_cos = 0;  // cos of the overhang threshold
++    Vec3d  normal_dir;
++    double normal_cos = 0;
++    bool   spatial() const { return has_box || has_sphere || has_z; }
++    bool   oriented() const { return has_overhang || has_normal; }
++};
++
++PaintRegion parse_region(const json &r, const Vec3d &plate_origin)
++{
++    PaintRegion out;
++    const char *hint = "region: \"all\", {all:true}, {box:{min:[x,y,z],max:[x,y,z]}}, {sphere:{center:[x,y,z],radius}}, {z_range:[lo,hi]}, "
++                       "{overhang_deg:N} or {normal:[x,y,z], max_angle_deg?}; several keys = their intersection. Coordinates are plate mm.";
++    if (r.is_string()) {
++        if (agent_lower(r.get<std::string>()) == "all") { out.all = true; return out; }
++        throw AgentError("invalid_param", "unknown region " + r.get<std::string>(), "region", hint);
++    }
++    if (!r.is_object() || r.empty()) throw AgentError("invalid_param", "`region` is required", "region", hint);
++    const Vec3d off(plate_origin.x(), plate_origin.y(), 0.);
++    for (auto it = r.begin(); it != r.end(); ++it) {
++        const std::string &k = it.key();
++        const json        &v = it.value();
++        if (k == "all") {
++            out.all = v.is_boolean() ? v.get<bool>() : true;
++        } else if (k == "box") {
++            if (!v.is_object() || !v.contains("min") || !v.contains("max"))
++                throw AgentError("invalid_param", "box is {min:[x,y,z], max:[x,y,z]}", "region.box", hint);
++            Vec3d a = vec3_arg(v["min"], "region.box.min"), b = vec3_arg(v["max"], "region.box.max");
++            out.box_min = a.cwiseMin(b) + off;
++            out.box_max = a.cwiseMax(b) + off;
++            out.has_box = true;
++        } else if (k == "sphere") {
++            if (!v.is_object() || !v.contains("center") || !v.contains("radius"))
++                throw AgentError("invalid_param", "sphere is {center:[x,y,z], radius}", "region.sphere", hint);
++            out.center = vec3_arg(v["center"], "region.sphere.center") + off;
++            out.radius = num_arg(v["radius"], "region.sphere.radius");
++            if (out.radius <= 0) throw AgentError("invalid_param", "sphere radius must be > 0", "region.sphere.radius");
++            out.has_sphere = true;
++        } else if (k == "z_range") {
++            if (!v.is_array() || v.size() != 2) throw AgentError("invalid_param", "z_range is [lo, hi] (mm above the plate)", "region.z_range", hint);
++            double a = num_arg(v[0], "region.z_range"), b = num_arg(v[1], "region.z_range");
++            out.z_lo = std::min(a, b);
++            out.z_hi = std::max(a, b);
++            out.has_z = true;
++        } else if (k == "overhang_deg") {
++            double d = num_arg(v, "region.overhang_deg");
++            if (d <= 0 || d > 90) throw AgentError("invalid_param", "overhang_deg must be in (0, 90]", "region.overhang_deg");
++            out.overhang_cos = std::cos(d * M_PI / 180.);
++            out.has_overhang = true;
++        } else if (k == "normal") {
++            Vec3d n = vec3_arg(v, "region.normal");
++            if (n.norm() < 1e-9) throw AgentError("invalid_param", "normal must not be zero", "region.normal");
++            out.normal_dir = n.normalized();
++            out.has_normal = true;
++        } else if (k == "max_angle_deg") {
++            // read below with `normal`
++        } else {
++            throw AgentError("invalid_param", "unknown region key " + k, "region", hint);
++        }
++    }
++    if (out.has_normal) {
++        double a = r.contains("max_angle_deg") ? num_arg(r["max_angle_deg"], "region.max_angle_deg") : 30.;
++        if (a < 0 || a > 180) throw AgentError("invalid_param", "max_angle_deg must be in [0, 180]", "region.max_angle_deg");
++        out.normal_cos = std::cos(a * M_PI / 180.);
++    } else if (r.contains("max_angle_deg"))
++        throw AgentError("invalid_param", "max_angle_deg goes with normal", "region.max_angle_deg", hint);
++    if (!out.all && !out.spatial() && !out.oriented()) throw AgentError("invalid_param", "empty region", "region", hint);
++    return out;
++}
++
++using Coverage = TriangleSelector::RegionCoverage;
++
++Coverage combine(Coverage a, Coverage b)
++{
++    if (a == Coverage::None || b == Coverage::None) return Coverage::None;
++    if (a == Coverage::Full && b == Coverage::Full) return Coverage::Full;
++    return Coverage::Partial;
++}
++
++// How much of a world-space triangle the spatial part of the region covers. Conservative at the
++// boundary (bounding-box tests): the painter refines Partial triangles down to the edge limit.
++Coverage spatial_coverage(const PaintRegion &rg, const std::array<Vec3d, 3> &t)
++{
++    Vec3d lo = t[0].cwiseMin(t[1]).cwiseMin(t[2]);
++    Vec3d hi = t[0].cwiseMax(t[1]).cwiseMax(t[2]);
++    Coverage c = Coverage::Full;
++    if (rg.has_box) {
++        Coverage cb;
++        if ((hi.array() < rg.box_min.array()).any() || (lo.array() > rg.box_max.array()).any()) cb = Coverage::None;
++        else if ((lo.array() >= rg.box_min.array()).all() && (hi.array() <= rg.box_max.array()).all()) cb = Coverage::Full;
++        else cb = Coverage::Partial;
++        c = combine(c, cb);
++    }
++    if (rg.has_sphere) {
++        double r2 = rg.radius * rg.radius;
++        bool   inside = true;
++        for (const Vec3d &p : t) inside &= (p - rg.center).squaredNorm() <= r2;
++        Coverage cs;
++        if (inside) cs = Coverage::Full;
++        else {
++            Vec3d q = rg.center.cwiseMax(lo).cwiseMin(hi); // nearest point of the triangle's box
++            cs = (q - rg.center).squaredNorm() > r2 ? Coverage::None : Coverage::Partial;
++        }
++        c = combine(c, cs);
++    }
++    if (rg.has_z) {
++        Coverage cz;
++        if (hi.z() < rg.z_lo || lo.z() > rg.z_hi) cz = Coverage::None;
++        else if (lo.z() >= rg.z_lo && hi.z() <= rg.z_hi) cz = Coverage::Full;
++        else cz = Coverage::Partial;
++        c = combine(c, cz);
++    }
++    return c;
++}
++
++std::vector<const ModelVolume *> model_parts(const ModelObject *mo)
++{
++    std::vector<const ModelVolume *> v;
++    for (const ModelVolume *mv : mo->volumes)
++        if (mv->is_model_part()) v.push_back(mv);
++    return v;
++}
++
++// Parts to paint: `part` (index in project_objects' parts, must be a printable part) or every part.
++std::vector<size_t> paint_parts(const AgentArgs &a, const ModelObject *mo)
++{
++    std::vector<size_t> out;
++    if (a.has("part")) {
++        int part = a.int_or("part", -1);
++        if (part < 0 || part >= int(mo->volumes.size()))
++            throw AgentError("invalid_param", "no part " + std::to_string(part) + " (the object has " + std::to_string(mo->volumes.size()) + ")", "part",
++                             "Part indices are listed under parts in project_objects.");
++        if (!mo->volumes[part]->is_model_part())
++            throw AgentError("invalid_param", "part " + std::to_string(part) + " is a modifier / negative part / support volume; only printable parts are painted", "part");
++        out.push_back(size_t(part));
++    } else
++        for (size_t i = 0; i < mo->volumes.size(); ++i)
++            if (mo->volumes[i]->is_model_part()) out.push_back(i);
++    return out;
++}
++
++Transform3d volume_world_trafo(const ModelObject *mo, const ModelVolume *mv)
++{
++    return mo->instances.front()->get_matrix() * mv->get_matrix();
++}
++
++double its_area(const indexed_triangle_set &its, const Transform3d &trafo)
++{
++    double a = 0;
++    for (const stl_triangle_vertex_indices &f : its.indices) {
++        Vec3d p0 = trafo * its.vertices[f[0]].cast<double>();
++        Vec3d p1 = trafo * its.vertices[f[1]].cast<double>();
++        Vec3d p2 = trafo * its.vertices[f[2]].cast<double>();
++        a += 0.5 * (p1 - p0).cross(p2 - p0).norm();
++    }
++    return a;
++}
++
++// Painted area / leaf triangle counts of every paint layer of an object (all printable parts).
++json paint_summary(const ModelObject *mo)
++{
++    double surface = 0;
++    struct Acc { double area = 0; size_t facets = 0; };
++    Acc sup_enf, sup_blk, seam_enf, seam_blk, fuzzy;
++    std::map<int, Acc> color;
++    for (const ModelVolume *mv : model_parts(mo)) {
++        Transform3d trafo = volume_world_trafo(mo, mv);
++        surface += its_area(mv->mesh().its, trafo);
++        auto read = [&](const FacetsAnnotation &fa, const std::function<void(int, const indexed_triangle_set &)> &f) {
++            if (fa.empty()) return;
++            TriangleSelector sel(mv->mesh());
++            sel.deserialize(fa.get_data(), false);
++            std::vector<indexed_triangle_set> per;
++            sel.get_facets(per);
++            for (size_t t = 1; t < per.size(); ++t)
++                if (!per[t].indices.empty()) f(int(t), per[t]);
++        };
++        auto add = [&](Acc &acc, const indexed_triangle_set &its) { acc.area += its_area(its, trafo); acc.facets += its.indices.size(); };
++        read(mv->supported_facets, [&](int t, const indexed_triangle_set &its) {
++            if (t == int(EnforcerBlockerType::ENFORCER)) add(sup_enf, its); else if (t == int(EnforcerBlockerType::BLOCKER)) add(sup_blk, its); });
++        read(mv->seam_facets, [&](int t, const indexed_triangle_set &its) {
++            if (t == int(EnforcerBlockerType::ENFORCER)) add(seam_enf, its); else if (t == int(EnforcerBlockerType::BLOCKER)) add(seam_blk, its); });
++        read(mv->fuzzy_skin_facets, [&](int t, const indexed_triangle_set &its) { if (t == int(EnforcerBlockerType::FUZZY_SKIN)) add(fuzzy, its); });
++        read(mv->mmu_segmentation_facets, [&](int t, const indexed_triangle_set &its) { add(color[t], its); });
++    }
++    auto j = [](const Acc &a) { return json{{"area_mm2", rnd(a.area, 1)}, {"facets", a.facets}}; };
++    json colors = json::array();
++    for (auto &kv : color) colors.push_back(json{{"slot", kv.first}, {"area_mm2", rnd(kv.second.area, 1)}, {"facets", kv.second.facets}});
++    return json{{"surface_mm2", rnd(surface, 1)},
++                {"support_enforce", j(sup_enf)},
++                {"support_block", j(sup_blk)},
++                {"seam_enforce", j(seam_enf)},
++                {"seam_block", j(seam_blk)},
++                {"fuzzy_skin", j(fuzzy)},
++                {"color", colors}};
++}
++
++// The UI updates a painting gizmo makes after writing paint into the model (update_model_object).
++void after_paint_changed(Plater &p, size_t obj_idx, bool color)
++{
++    wxGetApp().obj_list()->update_info_items(obj_idx);
++    if (color) p.get_partplate_list().notify_instance_update(int(obj_idx), 0);
++    // Synchronously (the gizmos post EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS, which starts the same
++    // timer, but a slice requested right after must see the change).
++    p.schedule_background_process();
++    p.canvas3D()->set_as_dirty();
++    p.canvas3D()->request_extra_frame();
++}
++
++std::string effective_option(const ModelObject *mo, const std::string &key)
++{
++    if (mo->config.has(key)) return mo->config.opt_serialize(key);
++    const DynamicPrintConfig &pc = wxGetApp().preset_bundle->prints.get_edited_preset().config;
++    return pc.has(key) ? pc.opt_serialize(key) : std::string();
++}
++
++AgentReply do_object_paint(const AgentArgs &a)
++{
++    Plater      &p  = agent_plater();
++    size_t       id = agent_object_index(a);
++    ModelObject *mo = p.model().objects[id];
++    if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++    if (!a.has("kind")) throw AgentError("invalid_param", "`kind` is required", "kind", "Kinds: support_enforce, support_block, seam_enforce, seam_block, color, fuzzy_skin.");
++    const PaintKindInfo &kind  = paint_kind_arg(a.str("kind"), "kind");
++    const bool           erase = a.boolean_or("erase", false);
++
++    EnforcerBlockerType state = kind.state;
++    int                 slot  = 0;
++    const int           nfil  = wxGetApp().filaments_cnt();
++    if (kind.kind == PaintKind::Color) {
++        if (!erase) {
++            if (!a.has("slot")) throw AgentError("invalid_param", "`slot` (1-based filament) is required for color", "slot", "List slots with filament_list.");
++            slot = a.int_or("slot", 0);
++            if (slot < 1 || slot > nfil || slot > int(EnforcerBlockerType::ExtruderMax))
++                throw AgentError("invalid_param", "no filament slot " + std::to_string(slot) + " (the project has " + std::to_string(nfil) + ")", "slot",
++                                 "Add a slot with filament_add first.");
++            state = EnforcerBlockerType(slot);
++        }
++    }
++    if (erase) state = EnforcerBlockerType::NONE;
++
++    const int plate = p.get_partplate_list().find_instance(int(id), 0);
++    Vec3d     origin = plate >= 0 ? p.get_partplate_list().get_plate(plate)->get_origin() : Vec3d::Zero();
++    if (!a.has("region")) throw AgentError("invalid_param", "`region` is required", "region");
++    PaintRegion rg = parse_region(a.get("region"), origin);
++    const double resolution = a.num_or("resolution_mm", 0.4);
++    if (resolution < 0.05 || resolution > 10) throw AgentError("invalid_param", "resolution_mm must be in [0.05, 10]", "resolution_mm");
++
++    std::vector<size_t> parts = paint_parts(a, mo);
++    // Lowest point of the object: facets lying on the plate are not overhangs.
++    const double obj_bottom = mo->instance_bounding_box(0).min.z();
++
++    struct Result { size_t part; std::unique_ptr<TriangleSelector> sel; size_t touched = 0; bool budget = false; };
++    std::vector<Result> results;
++    const EnforcerBlockerType max_ebt = EnforcerBlockerType(std::min<int>(std::max(nfil, 2), int(EnforcerBlockerType::ExtruderMax)));
++    for (size_t vi : parts) {
++        const ModelVolume *mv  = mo->volumes[vi];
++        const Transform3d  tr  = volume_world_trafo(mo, mv);
++        const Matrix3d     nm  = tr.linear().inverse().transpose();
++        const indexed_triangle_set &its = mv->mesh().its;
++        Result r;
++        r.part = vi;
++        r.sel  = std::make_unique<TriangleSelector>(mv->mesh());
++        if (kind.kind == PaintKind::Color) r.sel->deserialize((mv->*kind.layer).get_data(), false, max_ebt);
++        else r.sel->deserialize((mv->*kind.layer).get_data(), false);
++
++        // Facets the orientation criteria allow, and the seeds of the walk (facets near the region).
++        std::vector<char> paintable(its.indices.size(), 1);
++        std::vector<int>  seeds;
++        for (size_t f = 0; f < its.indices.size(); ++f) {
++            const auto &face = its.indices[f];
++            std::array<Vec3d, 3> w = {tr * its.vertices[face[0]].cast<double>(), tr * its.vertices[face[1]].cast<double>(), tr * its.vertices[face[2]].cast<double>()};
++            if (rg.oriented()) {
++                Vec3d n = (nm * its_face_normal(its, face).cast<double>()).normalized();
++                bool  ok = true;
++                if (rg.has_overhang) {
++                    bool on_plate = std::max({w[0].z(), w[1].z(), w[2].z()}) <= obj_bottom + 0.05;
++                    ok &= !on_plate && (-n.z()) > rg.overhang_cos;
++                }
++                if (rg.has_normal) ok &= n.dot(rg.normal_dir) >= rg.normal_cos;
++                if (!ok) { paintable[f] = 0; continue; }
++            }
++            if (rg.spatial() && spatial_coverage(rg, w) == Coverage::None) continue;
++            seeds.push_back(int(f));
++        }
++        if (!seeds.empty()) {
++            const Transform3f trf = tr.cast<float>();
++            auto coverage = [&rg, &trf](const std::array<Vec3f, 3> &t) {
++                if (!rg.spatial()) return Coverage::Full;
++                std::array<Vec3d, 3> w = {(trf * t[0]).cast<double>(), (trf * t[1]).cast<double>(), (trf * t[2]).cast<double>()};
++                return spatial_coverage(rg, w);
++            };
++            TriangleSelector::RegionPaintResult pr =
++                r.sel->paint_region(seeds, coverage, state, float(resolution), 3000000, 20, nullptr, rg.oriented() ? &paintable : nullptr, &trf);
++            r.touched = pr.facets_touched;
++            r.budget  = pr.node_budget_exhausted;
++        }
++        results.push_back(std::move(r));
++    }
++
++    // Did anything change? Compare with the stored paint before taking the snapshot.
++    bool changed = false;
++    for (const Result &r : results)
++        if (r.sel->serialize() != (mo->volumes[r.part]->*kind.layer).get_data()) changed = true;
++
++    json reply;
++    reply["id"]   = id;
++    reply["kind"] = kind.name;
++    if (slot) reply["slot"] = slot;
++    reply["erase"] = erase;
++    bool closed = false;
++    if (changed) {
++        closed = close_painter_gizmo(p);
++        std::string name = erase ? std::string("Erase ") + kind.snapshot : std::string(kind.snapshot);
++        Plater::TakeSnapshot snapshot(&p, name, UndoRedo::SnapshotType::GizmoAction);
++        for (Result &r : results) (mo->volumes[r.part]->*kind.layer).set(*r.sel);
++        after_paint_changed(p, id, kind.kind == PaintKind::Color);
++    }
++    json pj = json::array();
++    bool budget = false;
++    for (const Result &r : results) {
++        pj.push_back(json{{"part", r.part}, {"name", mo->volumes[r.part]->name}, {"facets_touched", r.touched}});
++        budget |= r.budget;
++    }
++    reply["changed"] = changed;
++    reply["parts"]   = pj;
++    reply["paint"]   = paint_summary(mo);
++    if (closed) reply["closed_gizmo"] = true;
++    json warnings = json::array();
++    size_t touched = 0;
++    for (const Result &r : results) touched += r.touched;
++    if (touched == 0) warnings.push_back("the region matched no facet of the object (coordinates are plate mm: see bbox_min / bbox_max in project_objects)");
++    if (budget) warnings.push_back("the subdivision budget ran out; the region edge is coarser than resolution_mm");
++    if (!erase) {
++        if (kind.kind == PaintKind::FuzzySkin && effective_option(mo, "fuzzy_skin") == "disabled_fuzzy")
++            warnings.push_back("fuzzy_skin is \"disabled_fuzzy\" for this object, which ignores painted fuzzy skin: set it to \"none\" (allow paint)");
++        if ((kind.kind == PaintKind::SupportEnforce || kind.kind == PaintKind::SupportBlock) && effective_option(mo, "enable_support") != "1")
++            warnings.push_back("enable_support is off for this object: painted supports only take effect with it on (settings_set enable_support=true; "
++                               "support_type normal(manual) / tree(manual) makes support only where enforced)");
++        if (kind.kind == PaintKind::Color && nfil < 2)
++            warnings.push_back("the project has one filament slot: color painting only matters with more slots (filament_add)");
++    }
++    if (!warnings.empty()) reply["warnings"] = warnings;
++    return reply;
++}
++
++AgentReply do_object_paint_clear(const AgentArgs &a)
++{
++    Plater      &p  = agent_plater();
++    size_t       id = agent_object_index(a);
++    ModelObject *mo = p.model().objects[id];
++    std::vector<FacetsAnnotation ModelVolume::*> layers;
++    std::string what;
++    if (a.has("kind")) {
++        std::string k = agent_lower(a.str("kind"));
++        if (k == "support") layers.push_back(&ModelVolume::supported_facets), what = "support";
++        else if (k == "seam") layers.push_back(&ModelVolume::seam_facets), what = "seam";
++        else if (k == "all") what = "all";
++        else {
++            const PaintKindInfo &ki = paint_kind_arg(k, "kind");
++            layers.push_back(ki.layer);
++            what = ki.kind == PaintKind::SupportEnforce || ki.kind == PaintKind::SupportBlock ? "support"
++                 : ki.kind == PaintKind::SeamEnforce || ki.kind == PaintKind::SeamBlock     ? "seam"
++                                                                                           : ki.name;
++        }
++    } else
++        what = "all";
++    if (what == "all")
++        layers = {&ModelVolume::supported_facets, &ModelVolume::seam_facets, &ModelVolume::mmu_segmentation_facets, &ModelVolume::fuzzy_skin_facets};
++    std::vector<size_t> parts = paint_parts(a, mo);
++    bool any = false;
++    for (size_t vi : parts)
++        for (auto l : layers) any |= !(mo->volumes[vi]->*l).empty();
++    bool closed = false;
++    if (any) {
++        closed = close_painter_gizmo(p);
++        static const std::map<std::string, std::string> names = {
++            {"support", "Remove support painting"}, {"seam", "Remove seam painting"}, {"color", "Remove color painting"},
++            {"fuzzy_skin", "Remove fuzzy skin painting"}, {"all", "Remove painting"}};
++        Plater::TakeSnapshot snapshot(&p, names.at(what));
++        bool color = false;
++        for (size_t vi : parts)
++            for (auto l : layers) {
++                if ((mo->volumes[vi]->*l).empty()) continue;
++                (mo->volumes[vi]->*l).reset();
++                color |= l == &ModelVolume::mmu_segmentation_facets;
++            }
++        after_paint_changed(p, id, color);
++    }
++    json r = {{"id", id}, {"cleared", what}, {"changed", any}, {"paint", paint_summary(mo)}};
++    if (closed) r["closed_gizmo"] = true;
++    return r;
++}
++
++// ================================================================== variable layer height
++
++SlicingParameters slicing_params_for(const ModelObject *mo)
++{
++    DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config();
++    return PrintObject::slicing_parameters(cfg, *mo, float(mo->bounding_box().max.z()));
++}
++
++json layer_profile_summary(const ModelObject *mo)
++{
++    SlicingParameters     sp = slicing_params_for(mo);
++    std::vector<coordf_t> prof;
++    bool                  nozzle_reset = false;
++    PrintObject::update_layer_height_profile(*mo, sp, prof, nozzle_reset);
++    std::vector<coordf_t> layers = generate_object_layers(sp, prof, false);
++    double hmin = 1e9, hmax = 0, sum = 0;
++    size_t n = layers.size() / 2;
++    for (size_t i = 0; i + 1 < layers.size(); i += 2) {
++        double h = layers[i + 1] - layers[i];
++        hmin = std::min(hmin, h);
++        hmax = std::max(hmax, h);
++        sum += h;
++    }
++    json j;
++    j["variable"]          = mo->layer_height_profile.get().size() > 4; // what the object list's icon shows
++    j["object_height_mm"]  = rnd(sp.object_print_z_height());
++    j["layer_count"]       = n; // object layers (no raft), as slicing will produce
++    j["min_layer_height"]  = n ? rnd(hmin, 4) : 0.;
++    j["max_layer_height"]  = n ? rnd(hmax, 4) : 0.;
++    j["mean_layer_height"] = n ? rnd(sum / double(n), 4) : 0.;
++    j["first_layer_height"] = n ? rnd(layers[1] - layers[0], 4) : 0.;
++    j["allowed_range"]     = json::array({rnd(sp.min_layer_height, 4), rnd(sp.max_layer_height, 4)});
++    // The profile: [z, layer height] points, linearly interpolated (sampled when long).
++    json   pts  = json::array();
++    size_t npts = prof.size() / 2;
++    size_t step = std::max<size_t>(1, (npts + 47) / 48);
++    for (size_t i = 0; i < npts; i += step) pts.push_back(json::array({rnd(prof[2 * i], 2), rnd(prof[2 * i + 1], 4)}));
++    if (npts && (npts - 1) % step != 0) pts.push_back(json::array({rnd(prof[2 * (npts - 1)], 2), rnd(prof[2 * (npts - 1) + 1], 4)}));
++    j["profile"] = pts;
++    j["profile_points"] = npts;
++    if (nozzle_reset) j["warning"] = "the stored profile has layer heights outside the nozzle's range and is ignored";
++    return j;
++}
++
++// The Variable layer height tool keeps its own copy of the profile while open: reload it.
++void refresh_layer_editor(Plater &p)
++{
++    GLCanvas3D *c = p.canvas3D();
++    if (c->is_layers_editing_enabled()) {
++        c->enable_layers_editing(false);
++        c->enable_layers_editing(true);
++    }
++    c->set_as_dirty();
++    c->request_extra_frame();
++}
++
++void after_profile_changed(Plater &p, size_t id)
++{
++    // Synchronously (the gizmos post EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS, which starts the same
++    // timer, but a slice requested right after must see the change).
++    p.schedule_background_process();
++    wxGetApp().obj_list()->update_info_items(id);
++    refresh_layer_editor(p);
++}
++
++void require_fff_object(ModelObject *mo)
++{
++    if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++    if (model_parts(mo).empty()) throw AgentError("invalid_state", "the object has no printable part");
++}
++
++// ================================================================== height range modifiers
++
++std::string value_string(const json &v)
++{
++    if (v.is_string()) return v.get<std::string>();
++    if (v.is_boolean()) return v.get<bool>() ? "1" : "0";
++    if (v.is_number_integer()) return std::to_string(v.get<long long>());
++    if (v.is_number()) {
++        std::ostringstream ss;
++        ss.precision(10);
++        ss << v.get<double>();
++        return ss.str();
++    }
++    if (v.is_array()) {
++        std::string s;
++        for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + value_string(v[i]);
++        return s;
++    }
++    throw AgentError("invalid_param", "unsupported value " + v.dump());
++}
++
++// Parse a setting value with the app's ConfigDef, with the field's range check.
++ConfigOption *parse_setting(const std::string &key, const json &value, const ConfigOption *current)
++{
++    const ConfigOptionDef *def = print_config_def.get(key);
++    if (!def) throw AgentError("invalid_param", "unknown setting " + key, key, "Read the keys with settings_get.");
++    std::string s = value_string(value);
++    if (current && current->is_vector() && !value.is_array()) {
++        size_t      n = static_cast<const ConfigOptionVectorBase *>(current)->size();
++        std::string rep;
++        for (size_t i = 0; i < std::max<size_t>(1, n); ++i) rep += (i ? "," : "") + s;
++        s = rep;
++    }
++    DynamicPrintConfig tmp;
++    try {
++        ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::Disable);
++        tmp.set_deserialize(key, s, ctx);
++    } catch (const std::exception &e) {
++        std::string hint;
++        if (!def->enum_values.empty()) hint = "Allowed: " + boost::algorithm::join(def->enum_values, ", ");
++        throw AgentError("invalid_param", "invalid value for " + key + ": " + s + " (" + e.what() + ")", key, hint);
++    }
++    const ConfigOption *opt = tmp.option(key);
++    if (!opt) throw AgentError("invalid_param", "invalid value for " + key, key);
++    auto check = [&](double x) {
++        if (x < def->min || x > def->max) {
++            std::ostringstream ss;
++            ss << key << " must be between " << def->min << " and " << def->max << " (got " << x << ")";
++            throw AgentError("invalid_param", ss.str(), key);
++        }
++    };
++    switch (opt->type()) {
++    case coFloat: case coPercent: check(opt->getFloat()); break;
++    case coInt: check(double(opt->getInt())); break;
++    default: break;
++    }
++    return opt->clone();
++}
++
++json setting_json(const ConfigOption *opt)
++{
++    if (!opt) return nullptr;
++    switch (opt->type()) {
++    case coFloat: return opt->getFloat();
++    case coInt: return opt->getInt();
++    case coBool: return opt->getBool();
++    default: return opt->serialize();
++    }
++}
++
++json range_json(const t_layer_height_range &r, const ModelConfig &cfg)
++{
++    json vals = json::object();
++    for (const std::string &k : cfg.keys())
++        if (k != "extruder") vals[k] = setting_json(cfg.option(k));
++    int ext = cfg.has("extruder") ? cfg.opt_int("extruder") : 0;
++    return json{{"z_from", rnd(r.first)}, {"z_to", rnd(r.second)}, {"filament", ext}, {"values", vals}};
++}
++
++json ranges_json(const ModelObject *mo)
++{
++    json arr = json::array();
++    for (const auto &kv : mo->layer_config_ranges) arr.push_back(range_json(kv.first, kv.second));
++    return arr;
++}
++
++double printer_layer_limit(const char *key, int filament)
++{
++    const DynamicPrintConfig &cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
++    int i = std::max(0, filament - 1);
++    if (!cfg.has(key)) return 0;
++    double v = cfg.opt_float_nullable(key, i);
++    if (std::string(key) == "max_layer_height" && v < EPSILON) v = 0.75 * cfg.opt_float_nullable("nozzle_diameter", i);
++    return v;
++}
++
++// Rebuild the object's "Layers" items in the object list from layer_config_ranges.
++void rebuild_layer_items(size_t id)
++{
++    ObjectList          *ol    = wxGetApp().obj_list();
++    ObjectDataViewModel *model = ol->GetModel();
++    wxDataViewItem       obj_item = model->GetItemById(int(id));
++    if (!obj_item.IsOk()) return;
++    wxDataViewItem root = model->GetLayerRootItem(obj_item);
++    ModelObject   *mo   = agent_plater().model().objects[id];
++    if (root.IsOk()) {
++        if (mo->layer_config_ranges.empty()) {
++            model->Delete(root);
++            return;
++        }
++        model->DeleteChildren(root);
++        for (const auto &r : mo->layer_config_ranges) ol->add_layer_item(r.first, root);
++        ol->Expand(root);
++    } else if (!mo->layer_config_ranges.empty())
++        ol->add_layer_root_item(obj_item);
++}
++
++const t_layer_height_range *find_range(const ModelObject *mo, double from, double to)
++{
++    for (const auto &kv : mo->layer_config_ranges)
++        if (std::abs(kv.first.first - from) < 0.005 && std::abs(kv.first.second - to) < 0.005) return &kv.first;
++    return nullptr;
++}
++
++} // namespace
++
+ void register_agent_tools_paint(AgentServer &s)
+ {
+-    (void) s;
++    // ---------------------------------------------------------------- painting
++    agent_add_tool(s, "object_paint", [](const AgentArgs &a) -> AgentReply { return do_object_paint(a); });
++    agent_add_tool(s, "object_paint_clear", [](const AgentArgs &a) -> AgentReply { return do_object_paint_clear(a); });
++    agent_add_tool(s, "object_paint_info", [](const AgentArgs &a) -> AgentReply {
++        Plater &p  = agent_plater();
++        size_t  id = agent_object_index(a);
++        return json{{"id", id}, {"paint", paint_summary(p.model().objects[id])}};
++    });
++
++    // ---------------------------------------------------------------- variable layer height
++    // Same calls as the Variable layer height tool's Adaptive / Smooth / Reset buttons
++    // (GLCanvas3D::LayersEditing), on the ModelObject's layer_height_profile.
++    agent_add_tool(s, "layer_height_adaptive", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        require_fff_object(mo);
++        double q = a.num_or("quality", 0.5);
++        if (q < 0 || q > 1) throw AgentError("invalid_param", "quality must be between 0 and 1 (the tool's slider: 0 = finest layers, 1 = fastest)", "quality");
++        SlicingParameters sp = slicing_params_for(mo);
++        std::vector<coordf_t> prof = layer_height_profile_adaptive(sp, *mo, float(q));
++        p.take_snapshot("Variable layer height - Adaptive");
++        mo->layer_height_profile.set(prof);
++        after_profile_changed(p, id);
++        json r = layer_profile_summary(mo);
++        r["id"] = id;
++        r["quality"] = q;
++        return r;
++    });
++
++    agent_add_tool(s, "layer_height_smooth", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        require_fff_object(mo);
++        int radius = a.int_or("radius", 5);
++        if (radius < 1 || radius > 10) throw AgentError("invalid_param", "radius must be 1..10 (the tool's slider)", "radius");
++        HeightProfileSmoothingParams sm(unsigned(radius), a.boolean_or("keep_min", false));
++        SlicingParameters     sp = slicing_params_for(mo);
++        std::vector<coordf_t> prof;
++        bool                  nozzle_reset = false;
++        PrintObject::update_layer_height_profile(*mo, sp, prof, nozzle_reset);
++        prof = smooth_height_profile(prof, sp, sm);
++        p.take_snapshot("Variable layer height - Smooth all");
++        mo->layer_height_profile.set(prof);
++        after_profile_changed(p, id);
++        json r = layer_profile_summary(mo);
++        r["id"] = id;
++        r["radius"] = radius;
++        r["keep_min"] = sm.keep_min;
++        return r;
++    });
++
++    agent_add_tool(s, "layer_height_reset", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        require_fff_object(mo);
++        p.take_snapshot("Variable layer height - Reset");
++        mo->layer_height_profile.clear();
++        after_profile_changed(p, id);
++        json r = layer_profile_summary(mo);
++        r["id"] = id;
++        return r;
++    });
++
++    agent_add_tool(s, "layer_height_info", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        require_fff_object(mo);
++        json r = layer_profile_summary(mo);
++        r["id"] = id;
++        r["height_ranges"] = ranges_json(mo);
++        return r;
++    });
++
++    // ---------------------------------------------------------------- height range modifiers
++    // The object list's "Height range modifier" (Layers): ModelObject::layer_config_ranges.
++    agent_add_tool(s, "object_add_height_range", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        require_fff_object(mo);
++        if (!a.has("z_from") || !a.has("z_to")) throw AgentError("invalid_param", "`z_from` and `z_to` (mm above the plate) are required", "z_from");
++        double z_from = a.num("z_from"), z_to = a.num("z_to");
++        if (z_from < 0 || z_to <= z_from) throw AgentError("invalid_param", "need 0 <= z_from < z_to", "z_to");
++        double height = mo->instance_bounding_box(0).size().z();
++        if (z_from >= height - EPSILON)
++            throw AgentError("invalid_param", "z_from is above the object (height " + fmt_mm((height)) + " mm)", "z_from");
++
++        const t_layer_height_range *existing = find_range(mo, z_from, z_to);
++        if (!existing)
++            for (const auto &kv : mo->layer_config_ranges)
++                if (z_from < kv.first.second - EPSILON && z_to > kv.first.first + EPSILON)
++                    throw AgentError("invalid_state", "overlaps the height range " + fmt_mm((kv.first.first)) + "-" + fmt_mm((kv.first.second)) + " mm",
++                                     "z_from", "Ranges can't overlap: remove it with object_remove_height_range, or give exactly its z_from/z_to to change its settings.");
++
++        // Settings: what the object list offers for a height range (part settings + layer height),
++        // plus `extruder` (the range's filament, 0 = the object's).
++        json vals = a.has("values") ? a.get("values") : json::object();
++        if (!vals.is_object()) throw AgentError("invalid_param", "`values` must be {key: value, ...}", "values");
++        std::vector<std::string> allowed = SettingsFactory::get_options(true);
++        allowed.push_back("layer_height");
++        allowed.push_back("extruder");
++        const DynamicPrintConfig &global = wxGetApp().preset_bundle->prints.get_edited_preset().config;
++        ModelConfig defaults;
++        defaults.assign_config(wxGetApp().obj_list()->get_default_layer_config(int(id)));
++        const ModelConfig &base = existing ? mo->layer_config_ranges.at(*existing) : defaults;
++        std::vector<std::pair<std::string, std::unique_ptr<ConfigOption>>> parsed;
++        for (auto it = vals.begin(); it != vals.end(); ++it) {
++            const std::string &key = it.key();
++            if (std::find(allowed.begin(), allowed.end(), key) == allowed.end())
++                throw AgentError("invalid_param", key + " can't be set for a height range", key,
++                                 "Height ranges take layer_height, extruder and per-part process settings (walls, infill, speeds...). Object-wide settings go to object_settings_set.");
++            const ConfigOption *cur = base.has(key) ? base.option(key) : (mo->config.has(key) ? mo->config.option(key) : global.option(key));
++            parsed.emplace_back(key, std::unique_ptr<ConfigOption>(parse_setting(key, it.value(), cur)));
++        }
++        int filament = base.has("extruder") ? base.opt_int("extruder") : 0;
++        for (auto &kv : parsed)
++            if (kv.first == "extruder") {
++                filament = kv.second->getInt();
++                if (filament < 0 || filament > wxGetApp().filaments_cnt())
++                    throw AgentError("invalid_param", "no filament slot " + std::to_string(filament), "extruder", "0 = the object's filament, else a 1-based slot.");
++            }
++        for (auto &kv : parsed)
++            if (kv.first == "layer_height") {
++                double lh = kv.second->getFloat(), lo = printer_layer_limit("min_layer_height", filament), hi = printer_layer_limit("max_layer_height", filament);
++                if ((lo > 0 && lh < lo - EPSILON) || (hi > 0 && lh > hi + EPSILON))
++                    throw AgentError("invalid_param", "layer_height must be between " + fmt_mm((lo)) + " and " + fmt_mm((hi)) + " mm for this printer", "layer_height");
++            }
++
++        agent_select_objects({id});
++        p.take_snapshot(existing ? "Edit Height Range" : "Add Height Range");
++        t_layer_height_range key = existing ? *existing : t_layer_height_range(z_from, z_to);
++        ModelConfig &cfg = mo->layer_config_ranges[key];
++        if (!existing) cfg.assign_config(defaults.get());
++        for (auto &kv : parsed) cfg.set_key_value(kv.first, kv.second.release());
++        rebuild_layer_items(id);
++        wxGetApp().obj_list()->changed_object(int(id));
++        p.canvas3D()->set_as_dirty();
++        json r = {{"id", id}, {"range", range_json(key, cfg)}, {"updated", existing != nullptr}, {"height_ranges", ranges_json(mo)}};
++        if (z_to > height + EPSILON) r["note"] = "z_to is above the object top (" + fmt_mm((height)) + " mm); the range ends there";
++        return r;
++    });
++
++    agent_add_tool(s, "object_remove_height_range", [](const AgentArgs &a) -> AgentReply {
++        Plater      &p  = agent_plater();
++        size_t       id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        ObjectList  *ol = wxGetApp().obj_list();
++        if (mo->layer_config_ranges.empty()) throw AgentError("not_found", "the object has no height ranges", "id");
++        agent_select_objects({id});
++        ObjectDataViewModel *model = ol->GetModel();
++        if (a.boolean_or("all", false)) {
++            p.take_snapshot("Remove height ranges");
++            wxDataViewItem root = model->GetLayerRootItem(model->GetItemById(int(id)));
++            if (root.IsOk()) ol->del_subobject_item(root); // del_layers_from_object + remove the items
++            else {
++                mo->layer_config_ranges.clear();
++                ol->changed_object(int(id));
++            }
++        } else {
++            if (!a.has("z_from") || !a.has("z_to"))
++                throw AgentError("invalid_param", "give z_from and z_to of the range (or all: true)", "z_from", "Ranges: " + ranges_json(mo).dump());
++            const t_layer_height_range *r = find_range(mo, a.num("z_from"), a.num("z_to"));
++            if (!r) throw AgentError("not_found", "no height range " + a.str("z_from") + "-" + a.str("z_to"), "z_from", "Ranges: " + ranges_json(mo).dump());
++            t_layer_height_range range = *r;
++            wxDataViewItem item = model->GetItemByLayerRange(int(id), range);
++            if (item.IsOk()) ol->del_subobject_item(item); // takes the "Remove height range" snapshot
++            else ol->del_layer_from_object(int(id), range);
++            if (mo->layer_config_ranges.empty()) rebuild_layer_items(id);
++        }
++        p.canvas3D()->set_as_dirty();
++        return json{{"id", id}, {"height_ranges", ranges_json(mo)}};
++    });
++
++    agent_add_tool(s, "object_height_ranges", [](const AgentArgs &a) -> AgentReply {
++        Plater &p  = agent_plater();
++        size_t  id = agent_object_index(a);
++        return json{{"id", id}, {"height_ranges", ranges_json(p.model().objects[id])}};
++    });
+ }
+ 
+ }} // namespace Slic3r::GUI
+-- 
+2.54.0 (Apple Git-157)
+

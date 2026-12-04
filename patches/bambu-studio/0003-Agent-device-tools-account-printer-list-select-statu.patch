@@ -1,0 +1,1682 @@
+From 61216343224bb69cf4f47cc22faf31b39bd03432 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 04:16:44 +0300
+Subject: [PATCH 03/11] Agent device tools: account, printer
+ list/select/status/control/set/gcode/move/ams/files/camera, print_send via
+ SelectMachineDialog
+
+- AgentToolsDevice.cpp: account_status/login/logout, printer_list, printer_select (MonitorPanel path),
+  printer_status (temps, fans, AMS trays, HMS with texts, print error, SD, firmware), printer_control,
+  printer_set, printer_gcode, printer_move, printer_ams (StatusPanel command paths, confirm required),
+  printer_files (PrinterFileSystem, like the media panel).
+- AgentToolsPrint.cpp: print_send drives the plater-independent SelectMachineDialog hidden (same checks,
+  AMS mapping, PrintJob), dry_run, ams_mapping overrides, accept_warnings; print_job_status.
+- AgentToolsCamera.cpp: printer_camera, one JPEG through BambuSource (MJPEG streams only).
+- SelectMachineDialog: extract collect_send_warnings() from on_ok_btn; friend AgentPrintSend.
+---
+ src/slic3r/CMakeLists.txt           |   3 +
+ src/slic3r/GUI/AgentToolsCamera.cpp | 170 ++++++
+ src/slic3r/GUI/AgentToolsDevice.cpp | 784 +++++++++++++++++++++++++++-
+ src/slic3r/GUI/AgentToolsDevice.hpp |  27 +
+ src/slic3r/GUI/AgentToolsPrint.cpp  | 532 +++++++++++++++++++
+ src/slic3r/GUI/SelectMachine.cpp    |  45 +-
+ src/slic3r/GUI/SelectMachine.hpp    |   2 +
+ 7 files changed, 1544 insertions(+), 19 deletions(-)
+ create mode 100644 src/slic3r/GUI/AgentToolsCamera.cpp
+ create mode 100644 src/slic3r/GUI/AgentToolsDevice.hpp
+ create mode 100644 src/slic3r/GUI/AgentToolsPrint.cpp
+
+diff --git a/src/slic3r/CMakeLists.txt b/src/slic3r/CMakeLists.txt
+index 6a76514..1fda673 100644
+--- a/src/slic3r/CMakeLists.txt
++++ b/src/slic3r/CMakeLists.txt
+@@ -483,6 +483,9 @@ set(SLIC3R_GUI_SOURCES
+     GUI/AgentToolsApp.cpp
+     GUI/AgentToolsProject.cpp
+     GUI/AgentToolsDevice.cpp
++    GUI/AgentToolsDevice.hpp
++    GUI/AgentToolsPrint.cpp
++    GUI/AgentToolsCamera.cpp
+     GUI/TicketLoginGuard.hpp
+     Config/Snapshot.cpp
+     Config/Snapshot.hpp
+diff --git a/src/slic3r/GUI/AgentToolsCamera.cpp b/src/slic3r/GUI/AgentToolsCamera.cpp
+new file mode 100644
+index 0000000..be4f949
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsCamera.cpp
+@@ -0,0 +1,170 @@
++// Agent tool: printer_camera — one frame of the printer's live view, read through the network
++// plugin's BambuSource library (the same tunnel and URLs as the Device tab's MediaPlayCtrl).
++#include "AgentToolsDevice.hpp"
++
++#include <chrono>
++#include <future>
++#include <mutex>
++#include <thread>
++
++#include <boost/algorithm/string.hpp>
++#include <boost/lexical_cast.hpp>
++#include <boost/log/trivial.hpp>
++
++#include "GUI_App.hpp"
++#include "DeviceManager.hpp"
++#include "slic3r/Utils/NetworkAgent.hpp"
++#include "libslic3r/AppConfig.hpp"
++#include "libslic3r_version.h"
++
++#define BAMBU_DYNAMIC
++#include "Printer/BambuTunnel.h"
++
++// Same declaration as in PrinterFileSystem.cpp: the plugin's BambuSource entry points, loaded once.
++struct StaticBambuLib : BambuLib {
++    static StaticBambuLib &get(BambuLib * copy = nullptr);
++    static int Fake_Bambu_Create(Bambu_Tunnel*, char const*) { return -2; }
++    static void reset();
++    static void release();
++private:
++    std::vector<BambuLib *> copies_;
++};
++
++namespace Slic3r { namespace GUI {
++
++extern void refresh_agora_url(char const *device, char const *dev_ver, char const *channel, void *context, void (*callback)(void *context, char const *url));
++
++static std::mutex s_cam_log_mutex;
++static std::string s_cam_last_log;
++
++static void cam_log(void *, int level, tchar const *msg)
++{
++    std::string m = msg ? std::string((const char *) msg) : std::string();
++    {
++        std::lock_guard<std::mutex> l(s_cam_log_mutex);
++        if (level <= 1) s_cam_last_log = m;
++    }
++    BOOST_LOG_TRIVIAL(info) << "agent camera: " << m;
++    StaticBambuLib &lib = StaticBambuLib::get();
++    if (lib.Bambu_FreeLogMsg) lib.Bambu_FreeLogMsg(msg);
++}
++
++static AgentReply printer_camera(const AgentArgs &a)
++{
++    double      timeout_s = a.num_or("timeout_s", 20);
++    std::string route     = a.str_or("route", "auto");
++    if (route != "auto" && route != "lan" && route != "cloud") throw AgentError("invalid_param", "`route` must be auto, lan or cloud", "route");
++
++    std::string url, dev_id, dev_ver, used_route;
++    std::shared_ptr<std::promise<std::string>> remote;
++    AgentServer::run_on_gui([&]() {
++        MachineObject *obj = agentdev_find_printer(a);
++        dev_id             = obj->get_dev_id();
++        if (!obj->is_online()) throw AgentError("printer_offline", "printer `" + dev_id + "` is offline", "id");
++        if (!obj->is_info_ready(false))
++            throw AgentError("printer_not_ready", "the app has no live data from printer `" + dev_id + "` yet", "id",
++                             "Call printer_status for it first (or printer_select) and retry.");
++        int  lan_proto    = obj->liveview_local;
++        int  remote_proto = obj->get_liveview_remote();
++        bool lan_mode     = obj->is_lan_mode_printer();
++        std::string ip    = obj->get_dev_ip();
++        dev_ver           = obj->get_ota_version();
++        NetworkAgent *agent   = agentdev_net();
++        std::string   net_ver = agent ? agent->get_version() : "";
++        bool lan_ok = lan_proto > MachineObject::LVL_Disable && !ip.empty() && obj->has_access_right();
++        bool use_lan = route == "lan" || (route == "auto" && lan_ok && (lan_mode || !remote_proto));
++        if (use_lan) {
++            if (!lan_ok)
++                throw AgentError("not_reachable",
++                                 lan_proto == MachineObject::LVL_Disable ? "LAN live view is off on the printer" : "the printer's LAN address or access code is unknown",
++                                 "route", "Turn on LAN live view on the printer's screen, or use route \"cloud\".");
++            std::string user = "bblp", pw = obj->get_access_code();
++            if (lan_proto == MachineObject::LVL_Local) url = "bambu:///local/" + ip + ".?port=6000&user=" + user + "&passwd=" + pw;
++            else if (lan_proto == MachineObject::LVL_Rtsps) url = "bambu:///rtsps___" + user + ":" + pw + "@" + ip + "/streaming/live/1?proto=rtsps";
++            else url = "bambu:///rtsp___" + user + ":" + pw + "@" + ip + "/streaming/live/1?proto=rtsp";
++            url += "&device=" + dev_id + "&net_ver=" + net_ver + "&dev_ver=" + dev_ver + "&cli_id=" + wxGetApp().app_config->get("slicer_uuid") +
++                   "&cli_ver=" + std::string(SLIC3R_VERSION);
++            used_route = "lan";
++            return;
++        }
++        if (lan_mode) throw AgentError("not_reachable", "the printer is in LAN-only mode; the cloud can't stream it", "route", "Use route \"lan\".");
++        if (!remote_proto) throw AgentError("not_supported", "the printer doesn't offer a remote live view", "route");
++        if (!agent) throw AgentError("not_ready", "the network plugin is not loaded");
++        remote = std::make_shared<std::promise<std::string>>();
++        std::string protocols[] = {"", "\"tutk\"", "\"agora\"", "\"tutk\",\"agora\""};
++        agent->get_camera_url(dev_id + "|" + dev_ver + "|" + protocols[remote_proto & 3], [remote](std::string u) {
++            try { remote->set_value(u); } catch (...) {}
++        });
++        used_route = "cloud";
++    });
++
++    if (remote) {
++        auto fut = remote->get_future();
++        if (fut.wait_for(std::chrono::seconds(int(timeout_s))) != std::future_status::ready)
++            throw AgentError("timeout", "the cloud did not return a camera URL in time", "timeout_s");
++        url = fut.get();
++        if (!boost::algorithm::starts_with(url, "bambu:///"))
++            throw AgentError("camera_failed", "the cloud refused the live view: " + url, "route", "Try route \"lan\" if the printer is on this network.");
++        NetworkAgent *agent = agentdev_net();
++        url += "&device=" + dev_id + "&net_ver=" + (agent ? agent->get_version() : std::string()) + "&dev_ver=" + dev_ver +
++               "&refresh_url=" + boost::lexical_cast<std::string>(&refresh_agora_url) + "&cli_id=" + wxGetApp().app_config->get("slicer_uuid") +
++               "&cli_ver=" + std::string(SLIC3R_VERSION);
++    }
++
++    StaticBambuLib &lib = StaticBambuLib::get();
++    if (!lib.Bambu_Open || !lib.Bambu_ReadSample)
++        throw AgentError("not_supported", "the network plugin's BambuSource library is not loaded", {}, "The Rust side can take frames over LAN directly.");
++    auto         deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(int(timeout_s * 1000));
++    auto         expired  = [&]() { return std::chrono::steady_clock::now() > deadline; };
++    Bambu_Tunnel tunnel   = nullptr;
++    int          err      = lib.Bambu_Create(&tunnel, url.c_str());
++    if (err != 0) throw AgentError("camera_failed", "could not create the camera tunnel (" + std::to_string(err) + ")");
++    std::string frame, codec, fail;
++    try {
++        if (lib.Bambu_SetLogger) lib.Bambu_SetLogger(tunnel, &cam_log, nullptr);
++        err = lib.Bambu_Open(tunnel);
++        if (err == 0) err = Bambu_would_block;
++        while (err == Bambu_would_block && !expired()) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++            err = lib.Bambu_StartStream(tunnel, true);
++        }
++        Bambu_StreamInfo info{};
++        if (err == 0) err = lib.Bambu_GetStreamInfo(tunnel, 0, &info);
++        if (err == 0) {
++            codec = info.sub_type == MJPG ? "mjpeg" : "h264";
++            Bambu_Sample sample{};
++            while (!expired()) {
++                err = lib.Bambu_ReadSample(tunnel, &sample);
++                if (err == Bambu_would_block) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
++                if (err != 0) break;
++                if (sample.size > 0 && sample.buffer) {
++                    frame.assign((const char *) sample.buffer, sample.size);
++                    break;
++                }
++            }
++        }
++        if (frame.empty()) {
++            std::lock_guard<std::mutex> l(s_cam_log_mutex);
++            fail = expired() ? "timed out" : "error " + std::to_string(err);
++            if (!s_cam_last_log.empty()) fail += ": " + s_cam_last_log;
++        }
++    } catch (...) {
++        fail = "exception";
++    }
++    lib.Bambu_Close(tunnel);
++    lib.Bambu_Destroy(tunnel);
++
++    if (frame.empty())
++        throw AgentError("camera_failed", "no frame from the printer's camera (" + used_route + ", " + fail + ")", "route",
++                         "The camera may be in use or off; check the Device tab's live view, or try the other route.");
++    if (codec != "mjpeg" || frame.size() < 3 || (unsigned char) frame[0] != 0xFF || (unsigned char) frame[1] != 0xD8)
++        throw AgentError("not_supported", "this printer streams " + codec + " video; the app can't turn it into a JPEG on macOS", "route",
++                         "The Rust side can take frames over LAN directly.");
++    AgentReply r(json{{"id", dev_id}, {"route", used_route}, {"bytes", frame.size()}, {"mime", "image/jpeg"}});
++    r.images.push_back(AgentImage{"image/jpeg", frame});
++    return r;
++}
++
++void register_agent_tools_camera(AgentServer &s) { s.add("printer_camera", printer_camera, AgentThread::Worker); }
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsDevice.cpp b/src/slic3r/GUI/AgentToolsDevice.cpp
+index dce1d58..d37560a 100644
+--- a/src/slic3r/GUI/AgentToolsDevice.cpp
++++ b/src/slic3r/GUI/AgentToolsDevice.cpp
+@@ -1,11 +1,791 @@
+-// Agent tools: device (see AgentServer.hpp for the protocol).
++// Agent tools: Bambu account and printers (see AgentServer.hpp for the protocol and
++// docs/AGENT_TOOLS.md for the contract). Every tool calls the code path of the matching
++// UI action (Home / Device tab / StatusPanel), so the window stays in sync.
+ #include "AgentServer.hpp"
++#include "AgentToolsDevice.hpp"
++
++#include <chrono>
++#include <thread>
++
++#include <boost/algorithm/string.hpp>
++#include <boost/log/trivial.hpp>
++
++#include "GUI_App.hpp"
++#include "MainFrame.hpp"
++#include "Monitor.hpp"
++#include "I18N.hpp"
++#include "DeviceManager.hpp"
++#include "DeviceCore/DevManager.h"
++#include "DeviceCore/DevBed.h"
++#include "DeviceCore/DevChamber.h"
++#include "DeviceCore/DevExtruderSystem.h"
++#include "DeviceCore/DevNozzleSystem.h"
++#include "DeviceCore/DevFan.h"
++#include "DeviceCore/DevLamp.h"
++#include "DeviceCore/DevFilaSystem.h"
++#include "DeviceCore/DevHMS.h"
++#include "DeviceCore/DevHMSQuery.h"
++#include "DeviceCore/DevStorage.h"
++#include "DeviceCore/DevPrintOptions.h"
++#include "DeviceCore/DevInfo.h"
++#include "DeviceCore/DevAxis.h"
++#include "DeviceCore/DevConfig.h"
++#include "Printer/PrinterFileSystem.h"
++#include "slic3r/Utils/NetworkAgent.hpp"
++#include "libslic3r/AppConfig.hpp"
++#include "libslic3r_version.h"
+ 
+ namespace Slic3r { namespace GUI {
+ 
++// ------------------------------------------------------------------ helpers
++
++std::string agentdev_u8(const wxString &s) { return s.ToUTF8().data(); }
++
++DeviceManager &agentdev_manager()
++{
++    DeviceManager *dev = wxGetApp().getDeviceManager();
++    if (!dev) throw AgentError("not_ready", "the device manager is not ready (the network plugin may not be loaded)", {},
++                               "Check app_info.network_plugin_loaded; the app needs the Bambu network plugin for printers.");
++    return *dev;
++}
++
++NetworkAgent *agentdev_net() { return wxGetApp().getAgent(); }
++
++// All printers the app knows: cloud printers bound to the account and printers found on the LAN.
++static std::map<std::string, MachineObject *> all_machines(DeviceManager &dev)
++{
++    std::map<std::string, MachineObject *> m;
++    for (auto &kv : dev.get_user_machinelist())
++        if (kv.second) m[kv.first] = kv.second;
++    for (auto &kv : dev.get_local_machinelist())
++        if (kv.second && !m.count(kv.first)) m[kv.first] = kv.second;
++    return m;
++}
++
++MachineObject *agentdev_find_printer(const AgentArgs &a, const char *key)
++{
++    DeviceManager &dev = agentdev_manager();
++    if (!a.has(key)) {
++        if (MachineObject *sel = dev.get_selected_machine()) return sel;
++        throw AgentError("invalid_param", std::string("`") + key + "` is required (no printer is selected in the Device tab)", key,
++                         "Call printer_list for the printers' ids (serial numbers).");
++    }
++    std::string id = a.str(key);
++    auto        all = all_machines(dev);
++    auto        it  = all.find(id);
++    if (it != all.end()) return it->second;
++    for (auto &kv : all)
++        if (boost::iequals(kv.second->get_dev_name(), id)) return kv.second;
++    throw AgentError("printer_not_found", "no printer with id or name `" + id + "`", key,
++                     "Call printer_list for the printers' ids (serial numbers). Cloud printers need account_login; LAN printers must be on the same network.");
++}
++
++static std::string state_name(MachineObject *obj)
++{
++    if (!obj->is_online()) return "offline";
++    std::string s = obj->print_status;
++    if (s.empty()) return "unknown";
++    boost::algorithm::to_lower(s);
++    if (s == "pause") return "paused";
++    if (s == "finish") return "finished";
++    return s; // idle, running, prepare, slicing, failed, init
++}
++
++static const char *speed_name(int lvl)
++{
++    switch (lvl) {
++    case SPEED_LEVEL_SILENCE: return "silent";
++    case SPEED_LEVEL_NORMAL: return "standard";
++    case SPEED_LEVEL_RAPID: return "sport";
++    case SPEED_LEVEL_RAMPAGE: return "ludicrous";
++    default: return "unknown";
++    }
++}
++
++static int speed_level(const std::string &s)
++{
++    if (s == "silent" || s == "1") return SPEED_LEVEL_SILENCE;
++    if (s == "standard" || s == "normal" || s == "2") return SPEED_LEVEL_NORMAL;
++    if (s == "sport" || s == "3") return SPEED_LEVEL_RAPID;
++    if (s == "ludicrous" || s == "4") return SPEED_LEVEL_RAMPAGE;
++    throw AgentError("invalid_param", "`speed` must be silent, standard, sport or ludicrous", "speed");
++}
++
++json agentdev_printer_summary(MachineObject *obj)
++{
++    DeviceManager &dev = agentdev_manager();
++    MachineObject *sel = dev.get_selected_machine();
++    json           j;
++    j["id"]                = obj->get_dev_id();
++    j["name"]              = obj->get_dev_name();
++    j["model"]             = agentdev_u8(obj->get_printer_type_display_str());
++    j["model_id"]          = obj->printer_type;
++    j["online"]            = obj->is_online();
++    j["connection"]        = obj->is_lan_mode_printer() ? "lan" : "cloud";
++    j["bound_to_account"]  = dev.get_user_machinelist().count(obj->get_dev_id()) > 0;
++    j["on_lan"]            = dev.get_local_machinelist().count(obj->get_dev_id()) > 0;
++    j["ip"]                = obj->get_dev_ip();
++    j["access_code_known"] = obj->has_access_right();
++    j["state"]             = state_name(obj);
++    j["progress"]          = obj->mc_print_percent;
++    j["remaining_min"]     = obj->mc_left_time / 60;
++    j["task"]              = obj->subtask_name;
++    j["selected"]          = sel == obj;
++    return j;
++}
++
++static void check_publish(int rc, const std::string &what)
++{
++    if (rc != 0)
++        throw AgentError("command_failed", what + " could not be sent to the printer (code " + std::to_string(rc) + ")", {},
++                         "Check printer_status: the printer must be online; LAN-mode printers must be the selected printer (printer_select). "
++                         "Remote control may also be blocked for this account.");
++}
++
++static void require_online(MachineObject *obj)
++{
++    if (!obj->is_online())
++        throw AgentError("printer_offline", "printer `" + obj->get_dev_id() + "` is offline", "id", "Wait until printer_list shows it online.");
++}
++
++// Select the printer the way the Device tab's printer selector does (MonitorPanel::on_select_printer).
++void agentdev_select_printer(MachineObject *obj)
++{
++    DeviceManager &dev = agentdev_manager();
++    if (obj->is_lan_mode_printer() && !obj->has_access_right())
++        throw AgentError("access_code_required", "LAN printer `" + obj->get_dev_id() + "` needs its access code", "id",
++                         "Enter the access code in the app (Device tab > select the printer) once; the app remembers it.");
++    MainFrame *mf = wxGetApp().mainframe;
++    if (mf && mf->m_monitor) {
++        wxCommandEvent evt(wxEVT_COMMAND_CHOICE_SELECTED);
++        evt.SetString(obj->get_dev_id());
++        mf->m_monitor->on_select_printer(evt);
++    } else {
++        dev.set_selected_machine(obj->get_dev_id());
++    }
++    MachineObject *sel = dev.get_selected_machine();
++    if (!sel || sel->get_dev_id() != obj->get_dev_id())
++        throw AgentError("select_failed", "the app did not select printer `" + obj->get_dev_id() + "`", "id",
++                         "Check that it is online and listed by printer_list.");
++}
++
++static json tray_json(MachineObject *obj, const DevAmsTray &t, const std::string &ams_label, int slot1)
++{
++    json j;
++    j["ams"]  = ams_label;
++    j["slot"] = slot1;
++    if (ams_label != "ext") {
++        int ams_idx = atoi(t.ams_id.c_str());
++        j["tray_id"] = ams_idx * 4 + slot1 - 1;
++        j["name"]    = agentdev_u8(wxGetApp().transition_tridid(ams_idx * 4 + slot1 - 1, std::nullopt, obj));
++    } else {
++        j["tray_id"] = atoi(t.id.c_str());
++        j["name"]    = "Ext";
++    }
++    j["exists"] = t.is_exists;
++    if (t.is_exists || ams_label == "ext") {
++        j["type"]       = t.get_display_filament_type();
++        j["filament_id"] = t.setting_id;
++        j["sub_brand"]  = t.sub_brands;
++        j["color"]      = t.color.empty() ? "" : "#" + t.color;
++        if (t.cols.size() > 1) {
++            json c = json::array();
++            for (auto &s : t.cols) c.push_back("#" + s);
++            j["colors"] = c;
++        }
++        j["remain_pct"] = t.remain;
++        if (t.remain_g >= 0) j["remain_g"] = t.remain_g;
++        if (!t.nozzle_temp_min.empty()) j["nozzle_temp_range"] = {atoi(t.nozzle_temp_min.c_str()), atoi(t.nozzle_temp_max.c_str())};
++        j["info_ready"] = t.is_tray_info_ready();
++        j["rfid"]       = t.is_bbl;
++    }
++    return j;
++}
++
++static json status_json(MachineObject *obj)
++{
++    json j = agentdev_printer_summary(obj);
++    j["detail"] = agentdev_manager().get_selected_machine() == obj ? "full" : "key_fields";
++    j["info_ready"] = obj->is_info_ready(false);
++    j["connected"] = obj->is_connected();
++    {
++        auto age = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now() - obj->last_update_time).count();
++        j["last_update_s"] = obj->last_update_time.time_since_epoch().count() == 0 ? -1 : (long long) age;
++    }
++    // job
++    json job;
++    job["state"]          = j["state"];
++    job["stage"]          = agentdev_u8(obj->get_curr_stage());
++    job["stage_id"]       = obj->stage_curr;
++    job["progress"]       = obj->mc_print_percent;
++    job["remaining_min"]  = obj->mc_left_time / 60;
++    job["layer"]          = obj->curr_layer;
++    job["total_layers"]   = obj->total_layers;
++    job["task"]           = obj->subtask_name;
++    job["gcode_file"]     = obj->m_gcode_file;
++    job["sdcard_print"]   = obj->is_sdcard_printing();
++    job["can_pause"]      = obj->can_pause();
++    job["can_resume"]     = obj->can_resume();
++    job["can_stop"]       = obj->can_abort();
++    j["job"]              = job;
++
++    // temperatures
++    json temps;
++    json nozzles = json::array();
++    if (auto *ext = obj->GetExtderSystem()) {
++        for (const auto &e : ext->GetExtruders()) {
++            json n;
++            n["extruder"]   = e.GetExtId();
++            n["temp"]       = e.GetCurrentTemp();
++            n["target"]     = e.GetTargetTemp();
++            n["diameter_mm"] = e.GetNozzleDiameter();
++            n["type"]       = DevNozzle::GetNozzleTypeString(e.GetNozzleType());
++            n["has_filament"] = e.HasFilamentInExt();
++            nozzles.push_back(n);
++        }
++    }
++    temps["nozzles"] = nozzles;
++    if (!nozzles.empty()) {
++        temps["nozzle"]        = nozzles[0]["temp"];
++        temps["nozzle_target"] = nozzles[0]["target"];
++    }
++    if (auto *bed = obj->GetBed()) {
++        temps["bed"]        = bed->GetBedTemp();
++        temps["bed_target"] = bed->GetBedTempTarget();
++    }
++    if (auto ch = obj->GetChamber(); ch && ch->SupportChamberTempDisplay()) {
++        temps["chamber"]        = ch->GetChamberTemp();
++        temps["chamber_target"] = ch->GetChamberTempTarget();
++    }
++    temps["bed_max"] = obj->get_bed_temperature_limit();
++    if (obj->nozzle_temp_range.size() >= 2) temps["nozzle_max"] = obj->nozzle_temp_range[1];
++    j["temps"] = temps;
++
++    // fans (percent)
++    if (auto *fan = obj->GetFan()) {
++        auto pct = [](int v) { return (int) std::lround(v / 2.55); };
++        json f;
++        f["part_pct"]      = pct(fan->GetCoolingFanSpeed());
++        f["aux_pct"]       = pct(fan->GetBigFan1Speed());
++        f["chamber_pct"]   = pct(fan->GetBigFan2Speed());
++        f["heatbreak_pct"] = pct(fan->GetHeatBreakFanSpeed());
++        if (fan->GetSupportAirduct()) {
++            json parts = json::array();
++            for (auto &p : fan->GetAirDuctData().parts) parts.push_back({{"id", p.id}, {"func", p.func}, {"state_pct", p.state}});
++            f["airduct_parts"] = parts;
++        }
++        j["fans"] = f;
++    }
++    j["speed"]     = speed_name(obj->GetPrintingSpeedLevel());
++    j["speed_pct"] = obj->printing_speed_mag;
++    if (auto *lamp = obj->GetLamp()) j["light"] = lamp->IsChamberLightOn() ? "on" : "off";
++
++    // AMS
++    json ams = json::array();
++    if (auto fs = obj->GetFilaSystem()) {
++        for (auto &kv : fs->GetAmsList()) {
++            DevAms *a = kv.second;
++            if (!a) continue;
++            json u;
++            u["index"] = a->GetAmdIdInt();
++            u["id"]    = a->GetAmsId();
++            u["name"]  = agentdev_u8(a->GetDisplayName());
++            u["type"]  = (int) a->GetAmsType();
++            if (a->SupportHumidityLevel()) u["humidity_level"] = a->GetHumidityLevel();
++            if (a->SupportHumidityPercent()) u["humidity_pct"] = a->GetHumidityPercent();
++            u["temp"] = a->GetCurrentTemperature();
++            json trays = json::array();
++            for (auto &tk : a->GetTrays())
++                if (tk.second) trays.push_back(tray_json(obj, *tk.second, std::to_string(a->GetAmdIdInt()), atoi(tk.first.c_str()) + 1));
++            u["trays"] = trays;
++            ams.push_back(u);
++        }
++        json ext = json::array();
++        for (auto &kv : fs->GetVirtualTrays()) ext.push_back(tray_json(obj, kv.second, "ext", 1));
++        j["external_spools"] = ext;
++    }
++    j["ams"] = ams;
++    if (auto *ext = obj->GetExtderSystem()) {
++        std::string ams_id = ext->GetCurrentAmsId(), slot_id = ext->GetCurrentSlotId();
++        json        active;
++        if (!ams_id.empty() && ams_id != "255" && atoi(ams_id.c_str()) < 16 && !slot_id.empty() && slot_id != "255") {
++            active = {{"ams", atoi(ams_id.c_str())}, {"slot", atoi(slot_id.c_str()) + 1},
++                      {"name", agentdev_u8(wxGetApp().transition_tridid(atoi(ams_id.c_str()) * 4 + atoi(slot_id.c_str()), std::nullopt, obj))}};
++        } else if (!ams_id.empty() && (ams_id == "254" || ams_id == "255") && obj->is_filament_at_extruder()) {
++            active = {{"ams", "ext"}, {"slot", 1}, {"name", "Ext"}};
++        }
++        j["active_tray"] = active;
++    }
++
++    // errors
++    json hms = json::array();
++    if (auto *h = obj->GetHMS()) {
++        auto *mgr = wxGetApp().get_hms_query_mgr();
++        for (const auto &item : h->GetHMSItems()) {
++            json e;
++            std::string code = item.get_long_error_code();
++            e["code"] = code;
++            static const char *lv[] = {"unknown", "fatal", "serious", "common", "info"};
++            int l = (int) item.get_level();
++            e["level"] = (l >= 0 && l < 5) ? lv[l] : "unknown";
++            if (mgr) e["text"] = agentdev_u8(mgr->query_hms(obj->get_dev_id(), code).text);
++            hms.push_back(e);
++        }
++    }
++    j["hms"] = hms;
++    if (obj->print_error != 0) {
++        json pe;
++        pe["code"] = obj->print_error;
++        pe["code_str"] = obj->get_print_error_str();
++        if (auto *mgr = wxGetApp().get_hms_query_mgr()) pe["text"] = agentdev_u8(mgr->query_error(obj->get_dev_id(), obj->print_error).text);
++        j["print_error"] = pe;
++    } else
++        j["print_error"] = nullptr;
++
++    if (auto *st = obj->GetStorage()) {
++        static const char *sd[] = {"none", "normal", "abnormal", "readonly"};
++        int s = (int) st->get_sdcard_state();
++        j["sd_card"] = (s >= 0 && s < 4) ? sd[s] : "unknown";
++    }
++    j["wifi_signal"] = obj->wifi_signal;
++    j["firmware"]    = obj->get_ota_version();
++    return j;
++}
++
++// ------------------------------------------------------------------ printer_files
++
++void agentdev_wait_until(const std::function<bool()> &done, double timeout_s)
++{
++    auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(int(timeout_s * 1000));
++    while (std::chrono::steady_clock::now() < t_end) {
++        bool ok = false;
++        AgentServer::run_on_gui([&]() { ok = done(); });
++        if (ok) return;
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++    }
++}
++
++extern void refresh_agora_url(char const *device, char const *dev_ver, char const *channel, void *context, void (*callback)(void *context, char const *url));
++
++struct FilesSession
++{
++    boost::shared_ptr<PrinterFileSystem> fs;
++    bool                                 done = false;
++    std::string                          error;
++    int                                  error_code = 0;
++    std::string                          url_error;
++};
++
++static AgentReply printer_files(const AgentArgs &a)
++{
++    std::string type = a.str_or("type", "model");
++    PrinterFileSystem::FileType ftype;
++    if (type == "model" || type == "print") ftype = PrinterFileSystem::F_MODEL;
++    else if (type == "timelapse") ftype = PrinterFileSystem::F_TIMELAPSE;
++    else if (type == "video") ftype = PrinterFileSystem::F_VIDEO;
++    else throw AgentError("invalid_param", "`type` must be model, timelapse or video", "type");
++    std::string storage = a.str_or("storage", "sd");
++    if (storage != "sd" && storage != "internal") throw AgentError("invalid_param", "`storage` must be sd or internal", "storage");
++    double timeout_s = a.num_or("timeout_s", 25);
++
++    auto        sess = std::make_shared<FilesSession>();
++    std::string dev_id;
++    AgentServer::run_on_gui([&]() {
++        MachineObject *obj = agentdev_find_printer(a);
++        require_online(obj);
++        dev_id = obj->get_dev_id();
++        if (!obj->is_info_ready(false))
++            throw AgentError("printer_not_ready", "the app has no live data from printer `" + dev_id + "` yet", "id",
++                             "Call printer_status for it first (or printer_select) and retry.");
++        if (obj->is_camera_busy_off())
++            throw AgentError("printer_busy", "the printer is busy downloading; the storage can't be browsed now", "id");
++        int  local_proto  = obj->file_local;
++        int  remote_proto = obj->get_file_remote();
++        bool lan_mode     = obj->is_lan_mode_printer();
++        if (!local_proto && !remote_proto)
++            throw AgentError("not_supported", "this printer's firmware does not support browsing its storage", "id");
++        std::string ip = obj->get_dev_ip(), passwd = obj->get_access_code(), dev_ver = obj->get_ota_version();
++        NetworkAgent *agent = agentdev_net();
++        std::string   net_ver = agent ? agent->get_version() : "";
++        std::string   local_url;
++        if ((lan_mode || !remote_proto) && local_proto && !ip.empty()) {
++            local_url = "bambu:///local/" + ip + ".?port=6000&user=bblp&passwd=" + passwd + "&device=" + dev_id + "&net_ver=" + net_ver +
++                        "&dev_ver=" + dev_ver + "&cli_id=" + wxGetApp().app_config->get("slicer_uuid") + "&cli_ver=" + std::string(SLIC3R_VERSION);
++        } else if (!remote_proto || lan_mode) {
++            throw AgentError("not_reachable", "the printer's storage is only reachable over the LAN and its IP is unknown", "id",
++                             "Make sure the printer is on the same network as this computer.");
++        }
++
++        sess->fs.reset(new PrinterFileSystem);
++        auto fs = sess->fs;
++        fs->Attached();
++        fs->SetFileType(ftype, storage == "internal" ? "internal" : "");
++        std::weak_ptr<FilesSession> ws = sess;
++        fs->Bind(EVT_STATUS_CHANGED, [ws, local_url, dev_id, dev_ver, remote_proto](wxCommandEvent &e) {
++            e.Skip();
++            auto s = ws.lock();
++            if (!s || !s->fs) return;
++            int status = e.GetInt();
++            if (status == PrinterFileSystem::Initializing) {
++                if (!local_url.empty()) {
++                    s->fs->SetUrl(local_url);
++                } else if (NetworkAgent *agent = agentdev_net()) {
++                    std::string protocols[] = {"", "\"tutk\"", "\"agora\"", "\"tutk\",\"agora\""};
++                    agent->get_camera_url(dev_id + "|" + dev_ver + "|" + protocols[remote_proto & 3],
++                                          [ws, dev_id, dev_ver, v = agent->get_version()](std::string url) {
++                        if (boost::algorithm::starts_with(url, "bambu:///")) {
++                            url += "&device=" + dev_id + "&net_ver=" + v + "&dev_ver=" + dev_ver +
++                                   "&refresh_url=" + boost::lexical_cast<std::string>(&refresh_agora_url) +
++                                   "&cli_id=" + wxGetApp().app_config->get("slicer_uuid") + "&cli_ver=" + std::string(SLIC3R_VERSION);
++                        }
++                        wxGetApp().CallAfter([ws, url]() {
++                            auto s = ws.lock();
++                            if (!s || !s->fs) return;
++                            if (boost::algorithm::starts_with(url, "bambu:///"))
++                                s->fs->SetUrl(url);
++                            else {
++                                s->url_error = url;
++                                s->fs->SetUrl("3");
++                            }
++                        });
++                    });
++                }
++            } else if (status == PrinterFileSystem::ListSyncing) {
++                s->fs->ListAllFiles();
++            } else if (status == PrinterFileSystem::ListReady) {
++                s->done = true;
++            } else if (status == PrinterFileSystem::Failed) {
++                int err = s->fs->GetLastError();
++                if (!PrinterFileSystem::isRetryOnError(err)) {
++                    s->done       = true;
++                    s->error_code = err;
++                    s->error      = agentdev_u8(e.GetString());
++                }
++            }
++        });
++        fs->Start();
++    });
++
++    agentdev_wait_until([&]() { return sess->done; }, timeout_s);
++
++    json reply;
++    AgentServer::run_on_gui([&]() {
++        auto fs = sess->fs;
++        bool done = sess->done;
++        if (done && sess->error.empty() && sess->error_code == 0 && fs) {
++            json files = json::array();
++            for (size_t i = 0; i < fs->GetCount(); ++i) {
++                const auto &f = fs->GetFile(i);
++                json        jf;
++                jf["name"] = f.name;
++                jf["path"] = f.path;
++                jf["size"] = (unsigned long long) f.size;
++                jf["time"] = (long long) f.time;
++                files.push_back(jf);
++            }
++            reply = json{{"id", dev_id}, {"type", type}, {"storage", storage}, {"count", files.size()}, {"files", files}};
++        }
++        if (fs) {
++            fs->Stop(true);
++        }
++        sess->fs.reset();
++    });
++    if (reply.is_null()) {
++        if (!sess->done)
++            throw AgentError("timeout", "no file list from the printer within " + std::to_string((int) timeout_s) + " s", "timeout_s",
++                             "The printer's file service may be busy or unreachable; retry, or check the Device tab's storage view.");
++        throw AgentError("files_failed",
++                         "the printer's storage could not be read: " + (sess->error.empty() ? "error " + std::to_string(sess->error_code) : sess->error) +
++                             (sess->url_error.empty() ? "" : " (" + sess->url_error + ")"),
++                         {}, "Check that an SD card is inserted (printer_status.sd_card) and the printer is reachable.");
++    }
++    return reply;
++}
++
++// ------------------------------------------------------------------ registration
++
++void register_agent_tools_print(AgentServer &s);
++void register_agent_tools_camera(AgentServer &s);
++
+ void register_agent_tools_device(AgentServer &s)
+ {
+-    (void) s;
++    // ---------------- account
++    s.add("account_status", [](const AgentArgs &) -> AgentReply {
++        NetworkAgent *agent = agentdev_net();
++        json          j;
++        j["plugin_loaded"]  = agent != nullptr;
++        j["plugin_version"] = agent ? agent->get_version() : "";
++        bool logged_in      = agent && agent->is_user_login();
++        j["logged_in"]      = logged_in;
++        if (logged_in) {
++            j["user_id"]   = agent->get_user_id();
++            j["user_name"] = agent->get_user_name();
++            j["nickname"]  = agent->get_user_nickanme();
++        }
++        j["region"]           = wxGetApp().app_config->get_country_code();
++        j["server_connected"] = agent ? agent->is_server_connected() : false;
++        return j;
++    });
++
++    s.add("account_login", [](const AgentArgs &) -> AgentReply {
++        NetworkAgent *agent = agentdev_net();
++        if (!agent) throw AgentError("not_ready", "the network plugin is not loaded", {}, "The app needs the Bambu network plugin to sign in.");
++        if (agent->is_user_login())
++            return json{{"logged_in", true}, {"user_name", agent->get_user_name()}, {"opened", false}};
++        // The login window is modal; open it after this reply so the agent isn't blocked.
++        wxGetApp().CallAfter([]() { wxGetApp().request_login(true); });
++        return json{{"logged_in", false}, {"opened", true},
++                    {"hint", "The sign-in window is open in the app for the user. Poll account_status until logged_in is true."}};
++    });
++
++    s.add("account_logout", [](const AgentArgs &a) -> AgentReply {
++        NetworkAgent *agent = nullptr;
++        bool          was   = false;
++        AgentServer::run_on_gui([&]() {
++            agent = agentdev_net();
++            was   = agent && agent->is_user_login();
++        });
++        if (!was) return json{{"logged_in", false}};
++        a.require_confirm("This signs the Bambu account out of the app (cloud printers disappear until the user signs in again).");
++        // request_user_logout may ask about unsaved presets with a modal dialog: run it after this call.
++        wxGetApp().CallAfter([]() { wxGetApp().request_user_logout(); });
++        bool logged_in = true;
++        agentdev_wait_until([&]() { logged_in = agentdev_net() && agentdev_net()->is_user_login(); return !logged_in; }, 10);
++        return json{{"logged_in", logged_in}};
++    }, AgentThread::Worker);
++
++    // ---------------- printers
++    s.add("printer_list", [](const AgentArgs &) -> AgentReply {
++        DeviceManager &dev = agentdev_manager();
++        json           list = json::array();
++        for (auto &kv : all_machines(dev)) list.push_back(agentdev_printer_summary(kv.second));
++        NetworkAgent *agent = agentdev_net();
++        return json{{"logged_in", agent && agent->is_user_login()}, {"printers", list}};
++    });
++
++    s.add("printer_select", [](const AgentArgs &a) -> AgentReply {
++        MachineObject *obj = agentdev_find_printer(a);
++        agentdev_select_printer(obj);
++        return json{{"ok", true}, {"printer", agentdev_printer_summary(obj)}};
++    });
++
++    s.add("printer_status", [](const AgentArgs &a) -> AgentReply {
++        double timeout_s = a.num_or("timeout_s", 15);
++        bool   select    = a.boolean_or("select", false);
++        std::string dev_id;
++        AgentServer::run_on_gui([&]() {
++            MachineObject *obj = agentdev_find_printer(a);
++            dev_id             = obj->get_dev_id();
++            if (!obj->is_online()) return;
++            // The app only keeps the full state of the Device tab's printer; select it like the tab does.
++            if (select && agentdev_manager().get_selected_machine() != obj) agentdev_select_printer(obj);
++        });
++        auto find = [&]() { return all_machines(agentdev_manager())[dev_id]; };
++        if (select)
++            agentdev_wait_until([&]() { MachineObject *o = find(); return !o || !o->is_online() || o->is_info_ready(false); }, timeout_s);
++        json j;
++        AgentServer::run_on_gui([&]() {
++            MachineObject *o = find();
++            if (!o) throw AgentError("printer_not_found", "printer `" + dev_id + "` disappeared", "id");
++            j = status_json(o);
++        });
++        return j;
++    }, AgentThread::Worker);
++
++    s.add("printer_control", [](const AgentArgs &a) -> AgentReply {
++        MachineObject *obj    = agentdev_find_printer(a);
++        std::string    action = a.str("action");
++        if (action != "pause" && action != "resume" && action != "stop")
++            throw AgentError("invalid_param", "`action` must be pause, resume or stop", "action");
++        require_online(obj);
++        if (action == "pause" && !obj->can_pause()) throw AgentError("invalid_state", "the printer has no print to pause (state " + state_name(obj) + ")", "action");
++        if (action == "resume" && !obj->can_resume()) throw AgentError("invalid_state", "the printer has no paused print to resume (state " + state_name(obj) + ")", "action");
++        if (action == "stop" && !obj->can_abort()) throw AgentError("invalid_state", "the printer has no print to stop (state " + state_name(obj) + ")", "action");
++        a.require_confirm(action == "stop" ? "This cancels the running print on " + obj->get_dev_name() + "; it can't be resumed."
++                                           : "This will " + action + " the print on " + obj->get_dev_name() + ".");
++        int rc = action == "pause" ? obj->command_task_pause() : action == "resume" ? obj->command_task_resume() : obj->command_task_abort();
++        check_publish(rc, action);
++        return json{{"ok", true}, {"action", action}};
++    });
++
++    s.add("printer_set", [](const AgentArgs &a) -> AgentReply {
++        MachineObject *obj = agentdev_find_printer(a);
++        // validate everything first
++        auto int_in = [&](const char *k, int lo, int hi) {
++            int v = (int) std::lround(a.num(k));
++            if (v < lo || v > hi)
++                throw AgentError("invalid_param", std::string("`") + k + "` must be between " + std::to_string(lo) + " and " + std::to_string(hi), k);
++            return v;
++        };
++        int nozzle_max = obj->nozzle_temp_range.size() >= 2 ? obj->nozzle_temp_range[1] : 300;
++        std::optional<int> nozzle, bed, chamber, part, aux, cham_fan, speed;
++        std::optional<bool> light;
++        int extruder = a.int_or("extruder", MAIN_EXTRUDER_ID);
++        if (a.has("nozzle_temp")) nozzle = int_in("nozzle_temp", 0, nozzle_max);
++        if (a.has("bed_temp")) bed = int_in("bed_temp", 0, obj->get_bed_temperature_limit());
++        if (a.has("chamber_temp")) {
++            auto ch = obj->GetChamber();
++            if (!ch || !ch->SupportChamberEdit()) throw AgentError("not_supported", "this printer has no chamber heating control", "chamber_temp");
++            chamber = int_in("chamber_temp", 0, ch->GetChamberTempEditMax());
++        }
++        if (a.has("speed")) speed = speed_level(a.str("speed"));
++        if (a.has("light")) {
++            std::string l = a.str("light");
++            if (l != "on" && l != "off" && l != "true" && l != "false") throw AgentError("invalid_param", "`light` must be on or off", "light");
++            light = (l == "on" || l == "true");
++        }
++        if (a.has("part_fan_pct")) part = int_in("part_fan_pct", 0, 100);
++        if (a.has("aux_fan_pct")) aux = int_in("aux_fan_pct", 0, 100);
++        if (a.has("chamber_fan_pct")) cham_fan = int_in("chamber_fan_pct", 0, 100);
++        if (!nozzle && !bed && !chamber && !speed && !light && !part && !aux && !cham_fan)
++            throw AgentError("invalid_param", "nothing to set", {},
++                             "Pass one or more of nozzle_temp, bed_temp, chamber_temp, speed, light, part_fan_pct, aux_fan_pct, chamber_fan_pct.");
++        if (speed && !obj->is_in_printing() && !obj->is_in_printing_pause())
++            throw AgentError("invalid_state", "the print speed can only be changed while printing", "speed");
++        if (nozzle && obj->GetExtderSystem()->GetTotalExtderCount() > 1 && extruder != MAIN_EXTRUDER_ID && extruder != DEPUTY_EXTRUDER_ID)
++            throw AgentError("invalid_param", "`extruder` must be 0 (right/main) or 1 (left)", "extruder");
++        require_online(obj);
++        a.require_confirm("This changes settings on printer " + obj->get_dev_name() + ".");
++
++        json done = json::object();
++        if (nozzle) {
++            // StatusPanel::on_set_nozzle_temp
++            if (obj->GetExtderSystem()->GetTotalExtderCount() <= 1) check_publish(obj->command_set_nozzle(*nozzle), "nozzle_temp");
++            else check_publish(obj->command_set_nozzle_new(extruder, *nozzle), "nozzle_temp");
++            done["nozzle_temp"] = *nozzle;
++        }
++        if (bed) { check_publish(obj->command_set_bed(*bed), "bed_temp"); done["bed_temp"] = *bed; }
++        if (chamber) { check_publish(obj->GetChamber()->CtrlSetChamberTemp(*chamber), "chamber_temp"); done["chamber_temp"] = *chamber; }
++        if (speed) { check_publish(obj->command_set_printing_speed((DevPrintingSpeedLevel) *speed), "speed"); done["speed"] = speed_name(*speed); }
++        if (light) {
++            obj->GetLamp()->CtrlSetChamberLight(*light ? DevLamp::LIGHT_EFFECT_ON : DevLamp::LIGHT_EFFECT_OFF);
++            done["light"] = *light ? "on" : "off";
++        }
++        // FanControlNew::command_control_fan: fan ids 1 part, 2 aux, 3 chamber; 10 % steps.
++        auto set_fan = [&](int id, int pct, const char *key) {
++            int step = (int) std::lround(pct / 10.0);
++            int rc;
++            if (!obj->is_enable_np || !obj->GetFan()->GetSupportAirduct())
++                rc = obj->GetFan()->command_control_fan(id, (int) std::floor(step * 25.5f));
++            else
++                rc = obj->GetFan()->command_control_fan_new(id, step * 10);
++            check_publish(rc, key);
++            done[key] = step * 10;
++        };
++        if (part) set_fan(DevFan::COOLING_FAN, *part, "part_fan_pct");
++        if (aux) set_fan(DevFan::BIG_COOLING_FAN, *aux, "aux_fan_pct");
++        if (cham_fan) set_fan(DevFan::CHAMBER_FAN, *cham_fan, "chamber_fan_pct");
++        return json{{"ok", true}, {"set", done}};
++    });
++
++    s.add("printer_gcode", [](const AgentArgs &a) -> AgentReply {
++        MachineObject *obj   = agentdev_find_printer(a);
++        std::string    gcode = a.str("gcode");
++        if (boost::trim_copy(gcode).empty()) throw AgentError("invalid_param", "`gcode` is empty", "gcode");
++        require_online(obj);
++        a.require_confirm("This sends raw G-code to printer " + obj->get_dev_name() + ".");
++        if (gcode.back() != '\n') gcode += '\n';
++        check_publish(obj->publish_gcode(gcode), "gcode");
++        return json{{"ok", true}};
++    });
++
++    s.add("printer_move", [](const AgentArgs &a) -> AgentReply {
++        MachineObject *obj  = agentdev_find_printer(a);
++        bool           home = a.boolean_or("home", false);
++        std::string    axis;
++        double         dist = 0;
++        if (!home) {
++            axis = boost::to_upper_copy(a.str("axis"));
++            if (axis != "X" && axis != "Y" && axis != "Z" && axis != "E")
++                throw AgentError("invalid_param", "`axis` must be x, y, z or e (or pass home: true)", "axis");
++            dist = a.num("distance_mm");
++            // The Device tab's jog buttons: X/Y/Z move 1 or 10 mm, E moves 10 mm.
++            double ad = std::abs(dist);
++            if (axis == "E" ? ad != 10 : (ad != 1 && ad != 10))
++                throw AgentError("invalid_param", axis == "E" ? "`distance_mm` must be 10 or -10 for e" : "`distance_mm` must be 1, -1, 10 or -10", "distance_mm",
++                                 "These are the Device tab's jog steps; repeat the call for longer moves.");
++        }
++        require_online(obj);
++        if (obj->is_in_printing() && !obj->is_in_printing_pause())
++            throw AgentError("invalid_state", "the printer is printing; axes can't be moved", "id");
++        if (axis == "E") {
++            auto ext = obj->GetExtderSystem()->GetCurrentExtder();
++            if (!ext || ext->GetCurrentTemp() < 170)
++                throw AgentError("nozzle_cold", "heat the nozzle above 170 °C before extruding or retracting", "axis",
++                                 "Use printer_set nozzle_temp first and wait until printer_status shows it.");
++        }
++        a.require_confirm(home ? "This homes all axes of printer " + obj->get_dev_name() + "."
++                               : "This moves the " + axis + " axis of printer " + obj->get_dev_name() + " by " + std::to_string((int) dist) + " mm.");
++        int rc;
++        if (home) rc = obj->GetAxis()->Ctrl_GoHome();
++        else if (axis == "E") {
++            auto ext = obj->GetExtderSystem()->GetCurrentExtder();
++            // StatusPanel: "up" (retract) is -10, "down" (extrude) is +10 in the UI wording
++            rc = obj->is_enable_np ? obj->command_extruder_control(ext->GetExtId(), dist) : obj->GetAxis()->Ctrl_Axis("E", 1.0, dist, 900);
++        } else
++            rc = obj->GetAxis()->Ctrl_Axis(axis, 1.0, dist, axis == "Z" ? 900 : 3000);
++        check_publish(rc, home ? "home" : "move");
++        return json{{"ok", true}};
++    });
++
++    s.add("printer_ams", [](const AgentArgs &a) -> AgentReply {
++        MachineObject *obj    = agentdev_find_printer(a);
++        std::string    action = a.str("action");
++        if (action != "load" && action != "unload") throw AgentError("invalid_param", "`action` must be load or unload", "action");
++        require_online(obj);
++        if (obj->is_in_printing() && !obj->is_in_printing_pause())
++            throw AgentError("invalid_state", "the printer is printing; filament can't be changed now", "action");
++        auto fs = obj->GetFilaSystem();
++        if (action == "unload") {
++            if (!obj->is_filament_at_extruder()) throw AgentError("invalid_state", "no filament is loaded in the extruder", "action");
++            auto        ext     = obj->GetExtderSystem();
++            std::string curr_ams = ext->GetCurrentAmsId();
++            a.require_confirm("This unloads the filament from printer " + obj->get_dev_name() + ".");
++            // StatusPanel::on_ams_unload
++            check_publish(obj->command_ams_change_filament(false, curr_ams.empty() ? "255" : curr_ams, "255"), "unload");
++            return json{{"ok", true}, {"action", "unload"}};
++        }
++        // load
++        std::string ams_s = a.str("ams");
++        bool        ext   = ams_s == "ext" || ams_s == "external";
++        int         slot  = a.int_or("slot", 1);
++        if (obj->GetFilaSwitch() && obj->GetFilaSwitch()->IsInstalled() && !a.has("extruder"))
++            throw AgentError("invalid_param", "this printer has a filament track switch; pass `extruder` (0 right, 1 left)", "extruder");
++        std::optional<int> extruder_id;
++        if (a.has("extruder")) extruder_id = a.int_or("extruder", 0);
++        int old_temp = -1, new_temp = -1;
++        auto mid = [](const std::string &lo, const std::string &hi) { return (!lo.empty() && !hi.empty()) ? (atoi(lo.c_str()) + atoi(hi.c_str())) / 2 : -1; };
++        if (ext) {
++            if (!fs || fs->GetVirtualTrays().empty()) throw AgentError("not_supported", "this printer has no external spool holder", "ams");
++            const DevAmsTray &t  = fs->GetVirtualTrays().begin()->second;
++            std::string       id = fs->GetVirtualTrays().begin()->first;
++            old_temp = new_temp = mid(t.nozzle_temp_min, t.nozzle_temp_max);
++            a.require_confirm("This loads the external spool into printer " + obj->get_dev_name() + ".");
++            int rc = (obj->is_enable_np || obj->is_enable_ams_np) ? obj->command_ams_change_filament(true, id, "0", old_temp, new_temp, extruder_id)
++                                                                  : obj->command_ams_change_filament(true, "254", "0", old_temp, new_temp, extruder_id);
++            check_publish(rc, "load");
++            return json{{"ok", true}, {"action", "load"}, {"tray", "Ext"}};
++        }
++        int ams_idx = (int) a.num("ams");
++        if (!fs || !fs->GetAmsById(std::to_string(ams_idx)))
++            throw AgentError("invalid_param", "no AMS unit " + std::to_string(ams_idx), "ams", "printer_status lists the AMS units (index) and their trays.");
++        if (slot < 1 || slot > 4) throw AgentError("invalid_param", "`slot` must be 1-4", "slot");
++        std::string ams_id = std::to_string(ams_idx), slot_id = std::to_string(slot - 1);
++        DevAmsTray *targ = obj->get_ams_tray(ams_id, slot_id);
++        if (!targ || !targ->is_exists) throw AgentError("invalid_param", "AMS " + ams_id + " slot " + std::to_string(slot) + " is empty", "slot");
++        DevAmsTray *curr = obj->get_curr_tray();
++        if (curr) old_temp = mid(curr->nozzle_temp_min, curr->nozzle_temp_max);
++        new_temp = mid(targ->nozzle_temp_min, targ->nozzle_temp_max);
++        std::string name = agentdev_u8(wxGetApp().transition_tridid(ams_idx * 4 + slot - 1, std::nullopt, obj));
++        a.require_confirm("This loads AMS tray " + name + " into printer " + obj->get_dev_name() + ".");
++        check_publish(obj->command_ams_change_filament(true, ams_id, slot_id, old_temp, new_temp, extruder_id), "load");
++        return json{{"ok", true}, {"action", "load"}, {"tray", name}};
++    });
++
++    s.add("printer_files", printer_files, AgentThread::Worker);
++
++    register_agent_tools_print(s);
++    register_agent_tools_camera(s);
+ }
+ 
+ }} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/AgentToolsDevice.hpp b/src/slic3r/GUI/AgentToolsDevice.hpp
+new file mode 100644
+index 0000000..bf2a0d0
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsDevice.hpp
+@@ -0,0 +1,27 @@
++// Shared helpers of the device agent tools (AgentToolsDevice/Print/Camera.cpp).
++#ifndef slic3r_GUI_AgentToolsDevice_hpp_
++#define slic3r_GUI_AgentToolsDevice_hpp_
++
++#include "AgentServer.hpp"
++#include <functional>
++#include <wx/string.h>
++
++namespace Slic3r {
++class DeviceManager;
++class MachineObject;
++class NetworkAgent;
++namespace GUI {
++
++std::string    agentdev_u8(const wxString &s);
++DeviceManager &agentdev_manager();   // throws not_ready
++NetworkAgent  *agentdev_net();
++// The printer named by args[key] (serial or name); the Device tab's printer when absent. GUI thread.
++MachineObject *agentdev_find_printer(const AgentArgs &a, const char *key = "id");
++// Select like the Device tab's printer selector. GUI thread.
++void           agentdev_select_printer(MachineObject *obj);
++json           agentdev_printer_summary(MachineObject *obj);
++// Poll `done` on the GUI thread until true or timeout (from a Worker tool).
++void           agentdev_wait_until(const std::function<bool()> &done, double timeout_s);
++
++}} // namespace Slic3r::GUI
++#endif
+diff --git a/src/slic3r/GUI/AgentToolsPrint.cpp b/src/slic3r/GUI/AgentToolsPrint.cpp
+new file mode 100644
+index 0000000..28881b6
+--- /dev/null
++++ b/src/slic3r/GUI/AgentToolsPrint.cpp
+@@ -0,0 +1,532 @@
++// Agent tools: print_send / print_job_status.
++//
++// print_send drives the app's own Print dialog (SelectMachineDialog) without showing it: the same
++// printer selection, pre-print checks (update_show_status), AMS mapping (do_ams_mapping / DevMapping),
++// "Pre-print check" confirmations (collect_send_warnings), PrintParams and PrintJob (on_send_print:
++// cloud start_print for cloud printers, start_local_print in LAN mode). The dialog is a friend of
++// AgentPrintSend for this.
++#include "AgentToolsDevice.hpp"
++
++#include <chrono>
++#include <thread>
++
++#include <boost/algorithm/string.hpp>
++#include <boost/log/trivial.hpp>
++#include <wx/weakref.h>
++
++#include "GUI_App.hpp"
++#include "Plater.hpp"
++#include "PartPlate.hpp"
++#include "SelectMachine.hpp"
++#include "PrePrintChecker.hpp"
++#include "BBLStatusBarPrint.hpp"
++#include "Jobs/PrintJob.hpp"
++#include "DeviceManager.hpp"
++#include "DeviceCore/DevManager.h"
++#include "DeviceCore/DevMapping.h"
++#include "DeviceCore/DevFilaSystem.h"
++#include "DeviceCore/DevStorage.h"
++#include "slic3r/Utils/NetworkAgent.hpp"
++#include "bambu_networking.hpp"
++
++namespace Slic3r { namespace GUI {
++
++static wxWeakRef<SelectMachineDialog> s_dlg;
++static std::string                    s_job_dev_id;
++static std::string                    s_job_task;
++static int                            s_job_plate = -1;
++static long long                      s_job_started = 0;
++
++static const char *stage_name(int st)
++{
++    switch (st) {
++    case BBL::PrintingStageCreate: return "create";
++    case BBL::PrintingStageUpload: return "upload";
++    case BBL::PrintingStageWaiting: return "waiting";
++    case BBL::PrintingStageSending: return "sending";
++    case BBL::PrintingStageRecord: return "record";
++    case BBL::PrintingStageWaitPrinter: return "wait_printer";
++    case BBL::PrintingStageFinished: return "finished";
++    case BBL::PrintingStageERROR: return "error";
++    default: return "preparing";
++    }
++}
++
++static std::string norm_color(const std::string &c)
++{
++    if (c.empty()) return c;
++    return c[0] == '#' ? c : "#" + c;
++}
++
++class AgentPrintSend
++{
++public:
++    SelectMachineDialog *dlg;
++    explicit AgentPrintSend(SelectMachineDialog *d) : dlg(d) {}
++
++    static bool transient(PrintDialogStatus s)
++    {
++        return s == PrintStatusInit || s == PrintStatusReading || s == PrintStatusConnectingServer || s == PrintStatusRefreshingMachineList ||
++               s == PrintStatusConnecting || s == PrintStatusReconnecting || s == PrintStatusRackReading || s == PrintStatusRackNozzleMappingWaiting;
++    }
++
++    PrintDialogStatus status() const { return dlg->m_print_status; }
++    bool              sending() const { return dlg->m_is_in_sending_mode; }
++    std::shared_ptr<PrintJob> job() const { return dlg->m_print_job; }
++
++    // Show(true) without showing the window, and the printer picked like the dialog's printer combobox.
++    void open(int plate_idx, MachineObject *obj)
++    {
++        dlg->set_print_type(PrintFromType::FROM_NORMAL);
++        dlg->prepare(plate_idx);
++        dlg->EnableEditing(true);
++        dlg->m_ams_mapping_result.clear();
++        dlg->show_status(PrintDialogStatus::PrintStatusInit);
++        dlg->set_default();
++        // Only the target printer in the list: the dialog's default pick must never select another printer.
++        dlg->m_list = {obj};
++        dlg->m_printer_box->SetPrinters(dlg->m_list);
++        dlg->m_printer_box->GetPrinterComboBox()->SetSelection(0);
++        wxCommandEvent evt;
++        dlg->on_selection_changed(evt);
++    }
++
++    void refresh(MachineObject *obj) { dlg->update_by_obj(obj); }
++
++    void set_option(const char *key, const std::string &value, const char *param)
++    {
++        auto it = dlg->m_checkbox_list.find(key);
++        if (it == dlg->m_checkbox_list.end() || !it->second->IsShown())
++            throw AgentError("not_supported", std::string("this printer has no `") + param + "` option in the Print dialog", param);
++        if (!it->second->contain_opt(value))
++            throw AgentError("invalid_param", std::string("`") + param + "` can't be " + value + " on this printer", param,
++                             "dry_run lists the options and their allowed values.");
++        it->second->setValue(value);
++    }
++
++    std::vector<FilamentInfo> &mapping() { return dlg->m_ams_mapping_result; }
++    const std::vector<FilamentInfo> &filaments() const { return dlg->m_filaments; }
++
++    void remap_all(MachineObject *obj, bool use_ams)
++    {
++        dlg->m_ams_mapping_result.clear();
++        dlg->do_ams_mapping(obj, use_ams);
++    }
++
++    // The mapping popup's selection (on_set_finish_mapping), then the exact tray data.
++    void map_slot(MachineObject *obj, int fila_id, const FilamentInfo &dst, const std::string &name)
++    {
++        wxColour c = DevAmsTray::decode_color(dst.color);
++        dlg->m_current_filament_id = fila_id;
++        wxCommandEvent evt;
++        evt.SetInt(dst.tray_id);
++        evt.SetString(wxString::Format("%d|%d|%d|%d|%s|%d|%s|%s", c.Red(), c.Green(), c.Blue(), c.Alpha(), wxString::FromUTF8(name), fila_id,
++                                       wxString::FromUTF8(dst.ams_id), wxString::FromUTF8(dst.slot_id)));
++        dlg->on_set_finish_mapping(evt);
++        for (auto &m : dlg->m_ams_mapping_result)
++            if (m.id == fila_id) {
++                m.tray_id = dst.tray_id;
++                m.ams_id  = dst.ams_id;
++                m.slot_id = dst.slot_id;
++                m.ctype   = dst.ctype;
++                m.colors.clear();
++                for (auto &col : dst.colors) m.colors.push_back(norm_color(col));
++                m.type = dst.type;
++            }
++        dlg->sync_ams_mapping_result(dlg->m_ams_mapping_result);
++    }
++
++    json checker_list(prePrintInfoLevel level) const
++    {
++        json out = json::array();
++        for (auto *lst : {&dlg->m_pre_print_checker.printerList, &dlg->m_pre_print_checker.filamentList})
++            for (auto &info : *lst)
++                if (info.level == level) {
++                    std::string m = agentdev_u8(info.msg);
++                    if (!info.tips.empty()) m += " (" + agentdev_u8(info.tips) + ")";
++                    out.push_back({{"kind", info.type == prePrintInfoType::Printer ? "printer" : "filament"}, {"message", m}});
++                }
++        return out;
++    }
++
++    json options() const
++    {
++        json o = json::object();
++        for (auto &kv : dlg->m_checkbox_list)
++            if (kv.second->IsShown()) o[kv.first] = kv.second->getValue();
++        o["external_change_assist"] = dlg->m_ext_change_assist;
++        return o;
++    }
++
++    json send_warnings(MachineObject *obj)
++    {
++        std::vector<ConfirmBeforeSendInfo> texts;
++        dlg->collect_send_warnings(obj, texts);
++        json out = json::array();
++        std::set<std::string> seen;
++        for (auto &t : texts) {
++            std::string s = agentdev_u8(t.text);
++            if (seen.insert(s).second) out.push_back(s);
++        }
++        return out;
++    }
++
++    bool mapping_strings(std::string &v0, std::string &v1, std::string &info) const { return dlg->get_ams_mapping_result(v0, v1, info); }
++    std::string project_name() const { return agentdev_u8(dlg->m_current_project_name); }
++    std::string printer_last_select() const { return dlg->m_printer_last_select; }
++    void        send() { dlg->on_send_print(); }
++    BBLStatusBarPrint *status_bar() const { return dlg->m_status_bar.get(); }
++    json        error_info() const
++    {
++        if (dlg->m_print_error_code == 0 && dlg->m_print_error_msg.empty()) return nullptr;
++        return json{{"code", dlg->m_print_error_code}, {"message", dlg->m_print_error_msg}, {"extra", dlg->m_print_error_extra}};
++    }
++};
++
++// Same check as on_send_print's s_is_ams_mapping_result_valid (which would show a modal dialog).
++static bool mapping_strings_valid(const std::string &a0, const std::string &a1)
++{
++    if (a0.empty() || a1.empty()) return false;
++    json v0 = json::parse(a0, nullptr, false), v1 = json::parse(a1, nullptr, false);
++    if (!v0.is_array() || !v1.is_array() || v0.empty() || v1.empty()) return false;
++    for (auto &i : v0)
++        if (!i.is_number_integer() || i.get<int>() != -1) return true;
++    for (auto &i : v1)
++        if (i.value("ams_id", -1) != VIRTUAL_TRAY_MAIN_ID || i.value("slot_id", -1) != VIRTUAL_TRAY_MAIN_ID) return true;
++    return false;
++}
++
++static std::string slot_name(MachineObject *obj, const FilamentInfo &t)
++{
++    if (devPrinterUtil::IsVirtualSlot(t.ams_id)) return t.ams_id == VIRTUAL_AMS_MAIN_ID_STR ? "Ext" : "Ext-L";
++    return agentdev_u8(wxGetApp().transition_tridid(t.tray_id, std::nullopt, obj));
++}
++
++// Trays the agent can map to (DevMappingUtil::enumerate_dest_slots, i.e. the mapping popup's items).
++static json trays_json(MachineObject *obj, const std::vector<FilamentInfo> &slots)
++{
++    json out = json::array();
++    for (auto &t : slots)
++        out.push_back({{"tray", slot_name(obj, t)}, {"tray_id", t.tray_id}, {"type", t.type}, {"color", norm_color(t.color)}, {"filament_id", t.filament_id}});
++    return out;
++}
++
++static const FilamentInfo *find_dest(MachineObject *obj, const std::vector<FilamentInfo> &slots, const json &v, int fila_slot)
++{
++    std::string want;
++    int         want_id = -1;
++    if (v.is_number_integer()) want_id = v.get<int>();
++    else if (v.is_string()) want = v.get<std::string>();
++    else if (v.is_object()) {
++        json ams = v.value("ams", json());
++        int  s   = v.value("slot", 1);
++        if (ams.is_string() && (ams == "ext" || ams == "external")) want = "Ext";
++        else if (ams.is_number_integer()) {
++            for (auto &t : slots)
++                if (!devPrinterUtil::IsVirtualSlot(t.ams_id) && t.ams_id == std::to_string(ams.get<int>()) && t.slot_id == std::to_string(s - 1)) return &t;
++        }
++    }
++    for (auto &t : slots) {
++        if (want_id >= 0 && t.tray_id == want_id) return &t;
++        if (!want.empty() && boost::iequals(slot_name(obj, t), want)) return &t;
++        if (!want.empty() && boost::iequals(want, "ext") && t.ams_id == VIRTUAL_AMS_MAIN_ID_STR) return &t;
++    }
++    throw AgentError("invalid_param", "ams_mapping for filament slot " + std::to_string(fila_slot) + ": no such tray " + v.dump(), "ams_mapping",
++                     "Use a tray name like \"A1\" / \"Ext\", a tray_id, or {\"ams\": 0, \"slot\": 1}; trays: " + trays_json(obj, slots).dump());
++}
++
++static json mapping_json(AgentPrintSend &ps, MachineObject *obj)
++{
++    json out = json::array();
++    for (auto &f : ps.filaments()) {
++        json m;
++        m["slot"]  = f.id + 1;
++        m["type"]  = f.type;
++        m["color"] = norm_color(f.color);
++        m["filament_id"] = f.filament_id;
++        m["used_g"] = f.used_g;
++        json to = nullptr;
++        for (auto &r : ps.mapping())
++            if (r.id == f.id && r.tray_id >= 0) {
++                std::string tray_type;
++                if (auto tray = obj->get_tray(r.ams_id, r.slot_id)) tray_type = tray->get_display_filament_type();
++                to = {{"tray", slot_name(obj, r)}, {"tray_id", r.tray_id}, {"ams_id", r.ams_id}, {"slot_id", r.slot_id}, {"type", tray_type},
++                      {"color", norm_color(r.color)}};
++            }
++        m["tray"] = to;
++        out.push_back(m);
++    }
++    return out;
++}
++
++static std::string status_hint(PrintDialogStatus st, const std::string &trays)
++{
++    switch (st) {
++    case PrintStatusNoUserLogin: return "Sign in first: account_login.";
++    case PrintStatusInvalidPrinter: return "Pick a printer from printer_list.";
++    case PrintStatusConnectingServer:
++    case PrintStatusReadingTimeout:
++    case PrintStatusReading: return "The app has no live data from the printer yet; check printer_status and retry.";
++    case PrintStatusInUpgrading: return "The printer is updating its firmware; wait and retry.";
++    case PrintStatusInSystemPrinting:
++    case PrintStatusInColdPull:
++    case PrintStatusInPrinting: return "The printer is busy; wait until printer_status shows it idle/finished.";
++    case PrintStatusBlankPlate: return "The plate is empty: add objects (project_import) and slice_plate.";
++    case PrintStatusSliceResultInvalid: return "Slice the plate first: slice_plate.";
++    case PrintStatusUnsupportedPrinter: return "The project's printer preset doesn't match this printer; select the matching printer preset (preset_select kind=printer) and slice again.";
++    case PrintStatusNoSdcard:
++    case PrintStatusLanModeNoSdcard:
++    case PrintStatusLanModeSDcardNotAvailable: return "Insert a working SD card in the printer.";
++    case PrintStatusTPUUnsupportAutoCali: return "Pass flow_calibration: \"off\".";
++    case PrintStatusNeedForceUpgrading:
++    case PrintStatusNeedConsistencyUpgrading: return "The printer's firmware must be updated in the Device tab first.";
++    case PrintStatusColorQuantityExceed: return "Reduce the number of filaments in the project.";
++    case PrintStatusAmsOnSettingup: return "The AMS is busy setting up; retry in a moment.";
++    case PrintStatusAmsMappingInvalid:
++    case PrintStatusAmsMappingU0Invalid:
++    case PrintStatusAmsMappingMixInvalid:
++    case PrintStatusInvalidMapping:
++    case PrintStatusHasFilamentInBlackListError:
++        return "Pass ams_mapping: an array with one entry per project filament slot (slot 1 first), each a tray name (\"A1\", \"Ext\"), "
++               "a tray_id or null for the automatic choice. Available trays: " + trays + ". Or use_ams: false for the external spool.";
++    case PrintStatusNozzleMatchInvalid:
++    case PrintStatusNozzleDataInvalid:
++    case PrintStatusNozzleDiameterMismatch:
++        return "The project's nozzle doesn't match the printer's (printer_status.temps.nozzles): select the printer preset with the right nozzle and slice again.";
++    default: return "Fix the reported problem on the printer or in the project and retry; dry_run shows the full check.";
++    }
++}
++
++static json job_status_json()
++{
++    json j;
++    SelectMachineDialog *d = s_dlg.get();
++    if (!d || s_job_dev_id.empty()) return json{{"active", false}, {"state", "none"}};
++    AgentPrintSend ps(d);
++    auto           job = ps.job();
++    j["printer"]    = s_job_dev_id;
++    j["task"]       = s_job_task;
++    j["plate"]      = s_job_plate;
++    j["started_at"] = s_job_started;
++    bool running    = job && job->is_running();
++    bool finished   = job && job->is_finished();
++    int  stage      = job ? job->get_print_stage() : -1;
++    std::string text = ps.status_bar() ? agentdev_u8(ps.status_bar()->get_status_text()) : "";
++    json err        = ps.error_info();
++    std::string state = running ? "sending" : finished ? "sent" : "failed";
++    if (!job) state = "failed";
++    j["active"]    = running;
++    j["state"]     = state;
++    j["stage"]     = stage_name(stage);
++    j["progress"]  = ps.status_bar() ? ps.status_bar()->get_progress() : 0;
++    j["message"]   = text;
++    j["error"]     = (state == "failed") ? (err.is_null() ? json(text) : err) : json(nullptr);
++    if (MachineObject *obj = agentdev_manager().get_my_machine(s_job_dev_id)) j["printer_state"] = agentdev_printer_summary(obj);
++    return j;
++}
++
++static AgentReply print_send(const AgentArgs &a)
++{
++    const bool   dry_run   = a.boolean_or("dry_run", false);
++    const double timeout_s = a.num_or("timeout_s", 30);
++    std::string  dev_id;
++    int          plate_idx = 0;
++
++    // ---- argument validation (before touching anything)
++    auto tri = [&](const char *k) -> std::optional<std::string> {
++        if (!a.has(k)) return std::nullopt;
++        const json &v = a.get(k);
++        if (v.is_boolean()) return std::string(v.get<bool>() ? "on" : "off");
++        if (v.is_string() && (v == "on" || v == "off" || v == "auto")) return v.get<std::string>();
++        throw AgentError("invalid_param", std::string("`") + k + "` must be true, false, \"on\", \"off\" or \"auto\"", k);
++    };
++    auto bed_leveling = tri("bed_leveling"), flow_cali = tri("flow_calibration"), timelapse = tri("timelapse"), nozzle_offset = tri("nozzle_offset_calibration");
++    if (a.boolean_or("vibration_calibration", false))
++        throw AgentError("not_supported", "the Print dialog has no vibration calibration option (it is always off for print jobs)", "vibration_calibration");
++    if (a.has("layer_inspect") && !a.boolean_or("layer_inspect", true))
++        throw AgentError("not_supported", "the Print dialog always enables first-layer inspection where the printer has it", "layer_inspect");
++    const json &mapping_arg = a.get("ams_mapping");
++    if (!mapping_arg.is_null() && !mapping_arg.is_array() && !mapping_arg.is_object())
++        throw AgentError("invalid_param", "`ams_mapping` must be an array (one entry per filament slot) or an object {\"slot\": tray}", "ams_mapping");
++
++    // ---- open the dialog for the printer and plate
++    AgentServer::run_on_gui([&]() {
++        NetworkAgent *agent = agentdev_net();
++        if (!agent) throw AgentError("not_ready", "the network plugin is not loaded");
++        Plater *plater = wxGetApp().plater();
++        if (!plater) throw AgentError("not_ready", "no plater");
++        MachineObject *obj = agentdev_find_printer(a);
++        dev_id             = obj->get_dev_id();
++        if (!obj->is_lan_mode_printer() && !agent->is_user_login())
++            throw AgentError("not_logged_in", "sign in to send to a cloud printer", {}, "account_login");
++        if (!obj->is_online()) throw AgentError("printer_offline", "printer `" + dev_id + "` is offline", "id");
++        if (obj->is_lan_mode_printer() && !obj->has_access_right())
++            throw AgentError("access_code_required", "LAN printer `" + dev_id + "` needs its access code", "id",
++                             "Enter the access code in the app once (Device tab).");
++        auto &plates = plater->get_partplate_list();
++        plate_idx    = a.has("plate") ? a.int_or("plate", 0) : plates.get_curr_plate_index();
++        if (plate_idx < 0 || plate_idx >= plates.get_plate_count())
++            throw AgentError("invalid_param", "no plate " + std::to_string(plate_idx), "plate", "Plates are 0-based; see project_objects.");
++        if (wxWindow *w = plater->get_select_machine_dialog(); w && w->IsShown())
++            throw AgentError("busy", "the Print dialog is open in the app", {}, "Ask the user to close it.");
++        if (s_dlg && s_dlg->IsShown()) throw AgentError("busy", "the agent's Print dialog is shown");
++        if (s_dlg) {
++            AgentPrintSend ps(s_dlg.get());
++            if (ps.job() && ps.job()->is_running())
++                throw AgentError("busy", "a print job is still being sent", {}, "Poll print_job_status until it finishes.");
++        }
++        if (plates.get_curr_plate_index() != plate_idx) plater->select_plate(plate_idx);
++        PartPlate *plate = plates.get_plate(plate_idx);
++        if (!plate->is_valid_gcode_file())
++            throw AgentError("not_sliced", "plate " + std::to_string(plate_idx) + " is not sliced", "plate", "Call slice_plate first.");
++        if (!s_dlg) s_dlg = new SelectMachineDialog(plater);
++        AgentPrintSend(s_dlg.get()).open(plate_idx, obj);
++    });
++
++    auto get_obj = [&]() -> MachineObject * {
++        MachineObject *o = agentdev_manager().get_my_machine(dev_id);
++        if (!o) throw AgentError("printer_not_found", "printer `" + dev_id + "` is no longer available", "id");
++        return o;
++    };
++
++    // ---- let the dialog read the printer (its refresh timer's job)
++    PrintDialogStatus st = PrintStatusInit;
++    agentdev_wait_until([&]() {
++        AgentPrintSend ps(s_dlg.get());
++        ps.refresh(get_obj());
++        st = ps.status();
++        return !AgentPrintSend::transient(st);
++    }, timeout_s);
++
++    json result;
++    AgentServer::run_on_gui([&]() {
++        MachineObject *obj = get_obj();
++        AgentPrintSend ps(s_dlg.get());
++        if (AgentPrintSend::transient(ps.status()))
++            throw AgentError("timeout", "the printer's data didn't arrive within " + std::to_string((int) timeout_s) + " s (" +
++                                            PrePrintChecker::get_print_status_info(ps.status()) + ")",
++                             "timeout_s", "Check printer_status and retry.");
++        // ---- options
++        if (bed_leveling) ps.set_option("bed_leveling", *bed_leveling, "bed_leveling");
++        if (flow_cali) ps.set_option("flow_cali", *flow_cali, "flow_calibration");
++        if (timelapse) ps.set_option("timelapse", *timelapse, "timelapse");
++        if (nozzle_offset) ps.set_option("nozzle_offset_cali", *nozzle_offset, "nozzle_offset_calibration");
++        // ---- mapping
++        if (a.has("use_ams")) ps.remap_all(obj, a.boolean_or("use_ams", true));
++        auto dests = DevMappingUtil::enumerate_dest_slots(obj);
++        if (!mapping_arg.is_null()) {
++            auto apply = [&](int slot, const json &v) {
++                if (v.is_null()) return;
++                bool used = false;
++                for (auto &f : ps.filaments()) used |= (f.id + 1 == slot);
++                if (!used)
++                    throw AgentError("invalid_param", "filament slot " + std::to_string(slot) + " is not used on this plate", "ams_mapping",
++                                     "dry_run lists the plate's filaments (mapping[].slot).");
++                const FilamentInfo *d = find_dest(obj, dests, v, slot);
++                ps.map_slot(obj, slot - 1, *d, slot_name(obj, *d));
++            };
++            if (mapping_arg.is_array())
++                for (size_t i = 0; i < mapping_arg.size(); ++i) apply(int(i) + 1, mapping_arg[i]);
++            else
++                for (auto it = mapping_arg.begin(); it != mapping_arg.end(); ++it) apply(atoi(it.key().c_str()), it.value());
++        }
++        ps.refresh(obj);
++        // requested options the dialog turned off (e.g. timelapse without storage)
++        json opts = ps.options();
++        if (timelapse && *timelapse == "on" && opts.value("timelapse", "") != "on")
++            throw AgentError("not_supported", "timelapse can't be enabled on this printer now", "timelapse");
++
++        std::string v0, v1, info;
++        ps.mapping_strings(v0, v1, info);
++        json errors   = ps.checker_list(prePrintInfoLevel::Error);
++        json warnings = ps.checker_list(prePrintInfoLevel::Warning);
++        json confirms = ps.send_warnings(obj);
++        PartPlate *plate = wxGetApp().plater()->get_partplate_list().get_plate(plate_idx);
++
++        result["printer"]  = agentdev_printer_summary(obj);
++        result["plate"]    = plate_idx;
++        result["task_name"] = ps.project_name();
++        result["status"]   = PrePrintChecker::get_print_status_info(ps.status());
++        result["ready"]    = errors.empty() && !PrePrintChecker::is_error(ps.status());
++        result["errors"]   = errors;
++        result["warnings"] = warnings;
++        result["confirmations"] = confirms;
++        result["mapping"]  = mapping_json(ps, obj);
++        result["trays"]    = trays_json(obj, dests);
++        result["options"]  = opts;
++        json params;
++        params["dev_id"]          = obj->get_dev_id();
++        params["connection_type"] = obj->connection_type();
++        params["route"]           = obj->is_lan_mode_printer() ? "lan: start_local_print (FTP upload + MQTT)" : "cloud: start_print";
++        params["plate_index"]     = plate_idx + 1;
++        params["task_bed_type"]   = bed_type_to_gcode_string(plate->get_bed_type(true));
++        params["ams_mapping"]     = json::parse(v0.empty() ? "[]" : v0, nullptr, false);
++        params["ams_mapping2"]    = json::parse(v1.empty() ? "[]" : v1, nullptr, false);
++        params["has_sdcard"]      = obj->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::HAS_SDCARD_NORMAL;
++        result["params"]          = params;
++
++        if (!result["ready"].get<bool>()) {
++            std::string msg = errors.empty() ? PrePrintChecker::get_print_status_info(ps.status()) : errors[0]["message"].get<std::string>();
++            std::string param;
++            PrintDialogStatus s = ps.status();
++            if (s == PrintStatusAmsMappingInvalid || s == PrintStatusAmsMappingU0Invalid || s == PrintStatusAmsMappingMixInvalid ||
++                s == PrintStatusInvalidMapping || s == PrintStatusHasFilamentInBlackListError)
++                param = "ams_mapping";
++            else if (s == PrintStatusSliceResultInvalid || s == PrintStatusBlankPlate) param = "plate";
++            else if (s == PrintStatusTPUUnsupportAutoCali) param = "flow_calibration";
++            else param = "id";
++            if (!dry_run)
++                throw AgentError("precheck_failed", msg, param,
++                                 status_hint(s, trays_json(obj, dests).dump()) + " Current mapping: " + result["mapping"].dump());
++        }
++        if (!dry_run && !mapping_strings_valid(v0, v1))
++            throw AgentError("precheck_failed", "the filament mapping is invalid and the print would fail", "ams_mapping",
++                             status_hint(PrintStatusAmsMappingInvalid, trays_json(obj, dests).dump()));
++    });
++
++    if (dry_run) {
++        result["dry_run"] = true;
++        return result;
++    }
++
++    bool has_warn = !result["warnings"].empty() || !result["confirmations"].empty();
++    if (has_warn && !a.boolean_or("accept_warnings", false))
++        throw AgentError("warnings_need_acceptance",
++                         "the Print dialog asks to confirm: " + result["confirmations"].dump() + " " + result["warnings"].dump(), "accept_warnings",
++                         "Show these to the user; if they agree, call again with \"accept_warnings\": true (and confirm).");
++    a.require_confirm("This starts printing plate " + std::to_string(plate_idx) + " (" + result["task_name"].get<std::string>() + ") on printer " +
++                      result["printer"]["name"].get<std::string>() + ".");
++
++    AgentServer::run_on_gui([&]() {
++        MachineObject *obj = get_obj();
++        AgentPrintSend ps(s_dlg.get());
++        if (ps.printer_last_select() != dev_id) throw AgentError("internal", "the Print dialog lost the printer selection; retry");
++        // the dialog sends to the Device tab's printer
++        if (agentdev_manager().get_selected_machine() != obj) agentdev_select_printer(obj);
++        s_job_dev_id  = dev_id;
++        s_job_task    = result["task_name"].get<std::string>();
++        s_job_plate   = plate_idx;
++        s_job_started = (long long) std::time(nullptr);
++        ps.send();
++        if (!ps.job()) {
++            std::string text = ps.status_bar() ? agentdev_u8(ps.status_bar()->get_status_text()) : "";
++            throw AgentError("send_failed", "the print job was not started: " + text, {}, "Slice the plate again and retry.");
++        }
++    });
++
++    if (a.boolean_or("wait", false)) {
++        agentdev_wait_until([&]() { AgentPrintSend ps(s_dlg.get()); return !(ps.job() && ps.job()->is_running()); }, a.num_or("wait_timeout_s", 300));
++    }
++    json out;
++    AgentServer::run_on_gui([&]() { out = job_status_json(); });
++    out["sent"] = result;
++    return out;
++}
++
++void register_agent_tools_print(AgentServer &s)
++{
++    s.add("print_send", print_send, AgentThread::Worker);
++    s.add("print_job_status", [](const AgentArgs &) -> AgentReply { return job_status_json(); });
++}
++
++}} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/SelectMachine.cpp b/src/slic3r/GUI/SelectMachine.cpp
+index 1f93a24..1bd7d5d 100644
+--- a/src/slic3r/GUI/SelectMachine.cpp
++++ b/src/slic3r/GUI/SelectMachine.cpp
+@@ -2564,21 +2564,11 @@ void SelectMachineDialog::on_reselect_dialog_btn_clicked(wxMouseEvent&)
+     m_best_pos_dialog->ShowModal();
+ }
+ 
+-void SelectMachineDialog::on_ok_btn(wxCommandEvent &event)
++// The confirmations the user is asked to accept before the job is sent (the "Pre-print check"
++// dialog of on_ok_btn). Also used by the agent print_send tool, which shows them to the agent.
++bool SelectMachineDialog::collect_send_warnings(MachineObject* obj_, std::vector<ConfirmBeforeSendInfo>& confirm_text)
+ {
+-    if (event.GetEventObject() == m_button_ensure)
+-        m_add_to_queue = false;
+-    BOOST_LOG_TRIVIAL(info);
+-
+     bool has_slice_warnings = false;
+-    bool is_printing_block  = false;
+-
+-    DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
+-    if (!dev) return;
+-    MachineObject* obj_ = dev->get_selected_machine();
+-    if (!obj_) return;
+-
+-    std::vector<ConfirmBeforeSendInfo> confirm_text;
+ 
+     // check more than one using in same external spool
+     std::unordered_set<string> main_external_spool_filas;
+@@ -2681,10 +2671,8 @@ void SelectMachineDialog::on_ok_btn(wxCommandEvent &event)
+         }
+     }
+ 
+-    if (m_print_type == PrintFromType::FROM_PRINT_QUEUE) {
+-        on_send_print();
+-        return;
+-    }
++    if (m_print_type == PrintFromType::FROM_PRINT_QUEUE)
++        return has_slice_warnings;
+ 
+     PartPlate* plate = m_plater->get_partplate_list().get_curr_plate();
+ 
+@@ -2736,6 +2724,29 @@ void SelectMachineDialog::on_ok_btn(wxCommandEvent &event)
+             break;
+         }
+     }
++    return has_slice_warnings;
++}
++
++void SelectMachineDialog::on_ok_btn(wxCommandEvent &event)
++{
++    if (event.GetEventObject() == m_button_ensure)
++        m_add_to_queue = false;
++    BOOST_LOG_TRIVIAL(info);
++
++    bool is_printing_block  = false;
++
++    DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
++    if (!dev) return;
++    MachineObject* obj_ = dev->get_selected_machine();
++    if (!obj_) return;
++
++    std::vector<ConfirmBeforeSendInfo> confirm_text;
++    bool has_slice_warnings = collect_send_warnings(obj_, confirm_text);
++
++    if (m_print_type == PrintFromType::FROM_PRINT_QUEUE) {
++        on_send_print();
++        return;
++    }
+ 
+     if (has_slice_warnings)
+     {
+diff --git a/src/slic3r/GUI/SelectMachine.hpp b/src/slic3r/GUI/SelectMachine.hpp
+index 6903f24..908cf80 100644
+--- a/src/slic3r/GUI/SelectMachine.hpp
++++ b/src/slic3r/GUI/SelectMachine.hpp
+@@ -311,6 +311,7 @@ class PrinterInfoBox;
+ struct QueuePrintContext;
+ class SelectMachineDialog : public DPIDialog
+ {
++    friend class AgentPrintSend; // the agent print_send tool drives this dialog without showing it
+ private:
+     int                                 m_current_filament_id{0};
+     int                                 m_print_plate_idx{0};
+@@ -567,6 +568,7 @@ public:
+     void on_cancel(wxCloseEvent& event);
+     void show_errors(wxString& info);
+     void on_ok_btn(wxCommandEvent& event);
++    bool collect_send_warnings(MachineObject* obj_, std::vector<ConfirmBeforeSendInfo>& confirm_text);
+     void on_add_to_queue_btn(wxCommandEvent& event);
+     void on_reselect_dialog_btn_clicked(wxMouseEvent&);
+     void Enable_Auto_Refill(bool enable);
+-- 
+2.54.0 (Apple Git-157)
+

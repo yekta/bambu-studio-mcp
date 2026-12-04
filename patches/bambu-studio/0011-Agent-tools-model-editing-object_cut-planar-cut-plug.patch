@@ -1,0 +1,1719 @@
+From 1192a0a94ac331e343cc723f089a07a360a9d4c9 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 13:11:09 +0300
+Subject: [PATCH 11/11] =?UTF-8?q?Agent=20tools:=20model=20editing=20?=
+ =?UTF-8?q?=E2=80=94=20object=5Fcut=20(planar=20cut=20+=20plug/dowel=20con?=
+ =?UTF-8?q?nectors),=20object=5Fboolean,=20object=5Fadd=5Ftext=20/=20objec?=
+ =?UTF-8?q?t=5Fedit=5Ftext,=20object=5Fsimplify,=20object=5Fmeasure,=20obj?=
+ =?UTF-8?q?ect=5Fbrim=5Fears(+=5Fclear),=20project=5Fimport=5Fsvg,=20objec?=
+ =?UTF-8?q?t=5Fassemble?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Each tool runs the gizmo's own code path: Cut (Cut + apply_cut_object_to_model), Mesh boolean
+(MeshBoolean::make_boolean + the gizmo's write-back), Text (GenerateTextJob / CreateObjectTextJob with
+the Text tool's TextInfo so it stays editable), Simplify (its_quadric_edge_collapse + paint re-projection),
+Measure (Measure::Measuring / get_measurement), Brim ears (first-layer slice + convex/concave corners),
+SVG (Plater::load_svg), Assemble (ObjectList::merge_objects).
+---
+ src/slic3r/GUI/AgentToolsModel.cpp | 1680 +++++++++++++++++++++++++++-
+ 1 file changed, 1678 insertions(+), 2 deletions(-)
+
+diff --git a/src/slic3r/GUI/AgentToolsModel.cpp b/src/slic3r/GUI/AgentToolsModel.cpp
+index f6e8b23..38fee49 100644
+--- a/src/slic3r/GUI/AgentToolsModel.cpp
++++ b/src/slic3r/GUI/AgentToolsModel.cpp
+@@ -1,11 +1,1687 @@
+-// Agent tools: model (see AgentServer.hpp / AgentToolsCommon.hpp). Owned by one engineer; keep it compiling.
++// Agent tools: model editing (Cut, Mesh boolean, Text, Simplify, Measure, Brim ears, SVG, Assemble).
++// Each tool runs the code path of the matching gizmo / menu action (see docs/AGENT_TOOLS.md), so the
++// window updates and Undo works. Coordinates in args and replies are plate mm (origin at the plate's
++// front-left corner, z up from the bed) unless stated.
+ #include "AgentToolsCommon.hpp"
+ 
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <numeric>
++#include <set>
++#include <thread>
++
++#include <boost/filesystem.hpp>
++#include <boost/nowide/convert.hpp>
++#include <wx/font.h>
++#include <wx/fontenum.h>
++
++#include "GUI_App.hpp"
++#include "GUI_ObjectList.hpp"
++#include "GLCanvas3D.hpp"
++#include "I18N.hpp"
++#include "format.hpp"
++#include "ObjectDataViewModel.hpp"
++#include "MainFrame.hpp"
++#include "Plater.hpp"
++#include "PartPlate.hpp"
++#include "Selection.hpp"
++#include "SurfaceDrag.hpp"
++#include "Gizmos/GLGizmosManager.hpp"
++#include "Gizmos/GLGizmoText.hpp"
++#include "Jobs/EmbossJob.hpp"
++#include "Jobs/Worker.hpp"
++#include "Jobs/CreateFontNameImageJob.hpp"
++#include "slic3r/Utils/WxFontUtils.hpp"
++#include "slic3r/Utils/RaycastManager.hpp"
++#include "libslic3r/AABBMesh.hpp"
++#include "libslic3r/BrimEarsPoint.hpp"
++#include "libslic3r/ClipperUtils.hpp"
++#include "libslic3r/CutUtils.hpp"
++#include "libslic3r/Emboss.hpp"
++#include "libslic3r/Geometry.hpp"
++#include "libslic3r/Measure.hpp"
++#include "libslic3r/MeshBoolean.hpp"
++#include "libslic3r/Model.hpp"
++#include "libslic3r/PresetBundle.hpp"
++#include "libslic3r/QuadricEdgeCollapse.hpp"
++#include "libslic3r/TriangleMesh.hpp"
++#include "libslic3r/TriangleMeshSlicer.hpp"
++#include "libslic3r/Utils.hpp"
++
+ namespace Slic3r { namespace GUI {
+ 
++namespace {
++
++namespace fs = boost::filesystem;
++
++// ---------------------------------------------------------------- helpers
++
++double rnd(double x, int digits = 3)
++{
++    double m = std::pow(10.0, digits);
++    double y = std::round(x * m) / m;
++    return y == 0 ? 0.0 : y;
++}
++
++json jv3(const Vec3d &v, int digits = 3) { return json::array({rnd(v.x(), digits), rnd(v.y(), digits), rnd(v.z(), digits)}); }
++
++void model_require_idle(Plater &p)
++{
++    if (p.is_any_job_running())
++        throw AgentError("busy", "another job (arrange, orient, text, boolean...) is still running", "", "Wait for it to finish and try again.");
++}
++
++// Close any open gizmo (as switching tools in the UI does) so its state can't interfere.
++void close_gizmos(Plater &p)
++{
++    if (GLCanvas3D *c = p.canvas3D()) c->reset_all_gizmos();
++}
++
++// Plate origin (world x,y) of the plate holding instance 0 of the object; zero when off-plate.
++Vec3d object_plate_origin(size_t idx)
++{
++    PartPlateList &pl    = agent_plater().get_partplate_list();
++    int            plate = pl.find_instance((int) idx, 0);
++    if (plate < 0) plate = pl.get_curr_plate_index();
++    Vec3d o = pl.get_plate(plate)->get_origin();
++    return Vec3d(o.x(), o.y(), 0.);
++}
++
++// Select exactly instance 0 of the object, as clicking it does.
++void select_single_instance(size_t id)
++{
++    Plater &p = agent_plater();
++    agent_select_objects({id});
++    Selection &sel = p.canvas3D()->get_selection();
++    if (!sel.is_single_full_instance()) {
++        sel.clear();
++        sel.add_instance((unsigned int) id, 0, true);
++        wxGetApp().obj_list()->update_selections();
++    }
++}
++
++// [x,y,z] or {x,y,z} -> Vec3d (missing keys = def).
++Vec3d parse_v3(const json &j, const char *name, const Vec3d &def = Vec3d::Zero())
++{
++    Vec3d v = def;
++    if (j.is_array() && (j.size() == 3 || j.size() == 2)) {
++        for (int i = 0; i < int(j.size()); ++i) {
++            if (!j[i].is_number()) throw AgentError("invalid_param", std::string("`") + name + "` must be [x, y, z] numbers", name);
++            v[i] = j[i].get<double>();
++        }
++        return v;
++    }
++    if (j.is_object()) {
++        const char *k[3] = {"x", "y", "z"};
++        for (int i = 0; i < 3; ++i)
++            if (j.contains(k[i])) {
++                if (!j[k[i]].is_number()) throw AgentError("invalid_param", std::string("`") + name + "." + k[i] + "` must be a number", name);
++                v[i] = j[k[i]].get<double>();
++            }
++        return v;
++    }
++    throw AgentError("invalid_param", std::string("`") + name + "` must be [x, y, z] or {x, y, z}", name);
++}
++
++// Printable parts (MODEL_PART) of instance 0, in world coordinates.
++TriangleMesh object_world_mesh(const ModelObject *mo, int instance = 0)
++{
++    TriangleMesh out;
++    if (mo->instances.empty()) return out;
++    Transform3d inst = mo->instances[instance]->get_matrix();
++    for (const ModelVolume *v : mo->volumes) {
++        if (!v->is_model_part()) continue;
++        TriangleMesh m = v->mesh();
++        m.transform(inst * v->get_matrix(), true);
++        out.merge(m);
++    }
++    return out;
++}
++
++double its_area(const indexed_triangle_set &its)
++{
++    double a = 0;
++    for (const auto &f : its.indices) {
++        const Vec3d p0 = its.vertices[f[0]].cast<double>(), p1 = its.vertices[f[1]].cast<double>(), p2 = its.vertices[f[2]].cast<double>();
++        a += 0.5 * (p1 - p0).cross(p2 - p0).norm();
++    }
++    return a;
++}
++
++json objects_from(size_t first)
++{
++    json arr = json::array();
++    for (size_t i = first; i < agent_plater().model().objects.size(); ++i) arr.push_back(agent_object_json(i));
++    return arr;
++}
++
++int index_of_object(const ModelObject *mo)
++{
++    const auto &objs = agent_plater().model().objects;
++    auto        it   = std::find(objs.begin(), objs.end(), mo);
++    return it == objs.end() ? -1 : int(it - objs.begin());
++}
++
++const Vec3d &face_dir(const std::string &face, const char *param)
++{
++    static const Vec3d top(0, 0, 1), bottom(0, 0, -1), front(0, -1, 0), back(0, 1, 0), left(-1, 0, 0), right(1, 0, 0);
++    if (face == "top") return top;
++    if (face == "bottom") return bottom;
++    if (face == "front") return front;
++    if (face == "back" || face == "rear") return back;
++    if (face == "left") return left;
++    if (face == "right") return right;
++    throw AgentError("invalid_param", "unknown face " + face, param, "Faces: top, bottom, front, back, left, right.");
++}
++
++// Ray from outside the object toward its bounding-box centre along -dir: the point of the object's
++// surface seen from that side (world coordinates). Returns false when nothing is hit.
++bool surface_point_from_side(const TriangleMesh &world_mesh, const Vec3d &dir, Vec3d &hit, Vec3d &normal, const Vec3d *through = nullptr)
++{
++    BoundingBoxf3 bb = world_mesh.bounding_box();
++    Vec3d         c  = through ? *through : bb.center();
++    double        r  = bb.size().norm() + 10.;
++    AABBMesh      am(world_mesh.its);
++    Vec3d         src = c + dir.normalized() * r;
++    auto          h   = am.query_ray_hit(src, -dir.normalized());
++    if (!h.is_hit()) return false;
++    hit    = h.position();
++    normal = h.normal().normalized();
++    if (normal.dot(dir) < 0) normal = -normal; // outward, toward the viewer
++    return true;
++}
++
++// ---------------------------------------------------------------- cut (GLGizmoAdvancedCut::perform_cut)
++
++// Copies of the free helpers of GLGizmoAdvancedCut.cpp (not declared in a header).
++void cut_update_object_cut_id(CutObjectBase &cut_id, ModelObjectCutAttributes attributes, const int dowels_count)
++{
++    if (!attributes.has(ModelObjectCutAttribute::KeepUpper) || !attributes.has(ModelObjectCutAttribute::KeepLower) ||
++        attributes.has(ModelObjectCutAttribute::InvalidateCutInfo))
++        return;
++    if (cut_id.id().invalid()) cut_id.init();
++    int cut_obj_cnt = -1;
++    if (attributes.has(ModelObjectCutAttribute::KeepUpper)) cut_obj_cnt++;
++    if (attributes.has(ModelObjectCutAttribute::KeepLower)) cut_obj_cnt++;
++    if (attributes.has(ModelObjectCutAttribute::CreateDowels)) cut_obj_cnt += dowels_count;
++    if (cut_obj_cnt > 0) cut_id.increase_check_sum(size_t(cut_obj_cnt));
++}
++
++void cut_synchronize_model_after_cut(Model &model, const CutObjectBase &cut_id)
++{
++    for (ModelObject *obj : model.objects)
++        if (obj->is_cut() && obj->cut_id.has_same_id(cut_id) && !obj->cut_id.is_equal(cut_id)) obj->cut_id.copy(cut_id);
++}
++
++// Connector positions on the cut section (plane-local 2D, mm): `count` points spread over the
++// section, each at least `clearance` mm inside its outline. Greedy farthest-point sampling over a
++// grid, starting from the point closest to the section's centroid.
++std::vector<Vec2d> auto_connector_points(const ExPolygons &section, int count, double clearance)
++{
++    std::vector<Vec2d> out;
++    ExPolygons         inner = offset_ex(section, -float(scale_(clearance)));
++    if (inner.empty() || count <= 0) return out;
++    BoundingBox bb = get_extents(inner);
++    double      w = unscale<double>(bb.size().x()), h = unscale<double>(bb.size().y());
++    double      step = std::max(0.25, std::max(w, h) / 60.);
++    std::vector<Vec2d> cand;
++    for (double y = unscale<double>(bb.min.y()); y <= unscale<double>(bb.max.y()); y += step)
++        for (double x = unscale<double>(bb.min.x()); x <= unscale<double>(bb.max.x()); x += step) {
++            Point pt(scale_(x), scale_(y));
++            for (const ExPolygon &e : inner)
++                if (e.contains(pt)) { cand.emplace_back(x, y); break; }
++        }
++    if (cand.empty()) return out;
++    // area-weighted centroid of the whole section
++    Vec2d  cen = Vec2d::Zero();
++    double ta  = 0;
++    for (const ExPolygon &e : section) {
++        double a = e.area();
++        Point  c = e.contour.centroid();
++        cen += unscale(c).cast<double>() * a;
++        ta += a;
++    }
++    if (ta > 0) cen /= ta;
++    size_t best = 0;
++    for (size_t i = 1; i < cand.size(); ++i)
++        if ((cand[i] - cen).squaredNorm() < (cand[best] - cen).squaredNorm()) best = i;
++    out.push_back(cand[best]);
++    std::vector<double> dmin(cand.size());
++    for (size_t i = 0; i < cand.size(); ++i) dmin[i] = (cand[i] - out[0]).squaredNorm();
++    while (int(out.size()) < count) {
++        size_t far = 0;
++        for (size_t i = 1; i < cand.size(); ++i)
++            if (dmin[i] > dmin[far]) far = i;
++        if (dmin[far] <= 0) break;
++        out.push_back(cand[far]);
++        for (size_t i = 0; i < cand.size(); ++i) dmin[i] = std::min(dmin[i], (cand[i] - cand[far]).squaredNorm());
++    }
++    return out;
++}
++
++AgentReply do_object_cut(const AgentArgs &a)
++{
++    Plater &p  = agent_plater();
++    size_t  id = agent_object_index(a);
++    model_require_idle(p);
++    ModelObject *mo = p.model().objects[id];
++    if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++    close_gizmos(p);
++    select_single_instance(id);
++
++    const Vec3d   origin = object_plate_origin(id);
++    TriangleMesh  wmesh  = object_world_mesh(mo);
++    BoundingBoxf3 bb     = wmesh.bounding_box();
++
++    // ---- plane (world coordinates)
++    const json &pl = a.get("plane");
++    if (!pl.is_object()) throw AgentError("invalid_param", "`plane` is required: {z: height} or {point: [x,y,z], normal: [x,y,z]}", "plane");
++    Vec3d center, normal(0, 0, 1);
++    if (pl.contains("z")) {
++        if (!pl["z"].is_number()) throw AgentError("invalid_param", "`plane.z` must be a number (mm above the bed)", "plane");
++        double z = pl["z"].get<double>();
++        center   = Vec3d(bb.center().x(), bb.center().y(), z);
++    } else if (pl.contains("point")) {
++        center = parse_v3(pl["point"], "plane.point") + origin;
++        if (pl.contains("normal")) normal = parse_v3(pl["normal"], "plane.normal");
++    } else
++        throw AgentError("invalid_param", "`plane` needs z, or point (+ normal)", "plane");
++    if (normal.norm() < 1e-9) throw AgentError("invalid_param", "`plane.normal` can't be zero", "plane");
++    normal.normalize();
++    {
++        double dmin = std::numeric_limits<double>::max(), dmax = -dmin;
++        for (const auto &v : wmesh.its.vertices) {
++            double d = (v.cast<double>() - center).dot(normal);
++            dmin = std::min(dmin, d), dmax = std::max(dmax, d);
++        }
++        if (!(dmin < -1e-4 && dmax > 1e-4))
++            throw AgentError("invalid_param", "the plane doesn't cross the object", "plane",
++                             "The object spans z " + std::to_string(rnd(bb.min.z(), 2)) + ".." + std::to_string(rnd(bb.max.z(), 2)) + " mm (project_objects bbox_min/bbox_max).");
++    }
++    Transform3d rotate_m = Transform3d::Identity();
++    rotate_m.linear()    = Eigen::Quaterniond::FromTwoVectors(Vec3d::UnitZ(), normal).toRotationMatrix();
++
++    // ---- options (defaults as the Cut tool: keep both, place the upper part on its cut face)
++    std::string keep = agent_lower(a.str_or("keep", "both"));
++    if (keep != "both" && keep != "upper" && keep != "lower") throw AgentError("invalid_param", "`keep` is both, upper or lower", "keep");
++    bool keep_upper = keep != "lower", keep_lower = keep != "upper";
++    bool place_upper = true, place_lower = false;
++    if (a.has("place_on_cut")) {
++        const json &pc = a.get("place_on_cut");
++        if (pc.is_boolean()) place_upper = place_lower = pc.get<bool>();
++        else if (pc.is_string()) {
++            std::string s = agent_lower(pc.get<std::string>());
++            if (s == "both") place_upper = place_lower = true;
++            else if (s == "none") place_upper = place_lower = false;
++            else if (s == "upper") place_upper = true, place_lower = false;
++            else if (s == "lower") place_upper = false, place_lower = true;
++            else throw AgentError("invalid_param", "`place_on_cut` is true/false or upper/lower/both/none", "place_on_cut");
++        } else throw AgentError("invalid_param", "`place_on_cut` is true/false or upper/lower/both/none", "place_on_cut");
++    }
++    bool flip_upper   = a.boolean_or("flip_upper", false);
++    bool flip_lower   = a.boolean_or("flip_lower", false);
++    bool cut_to_parts = a.boolean_or("cut_to_parts", false);
++    if (flip_upper && place_upper) place_upper = false; // the gizmo offers one or the other per part
++    if (flip_lower && place_lower) place_lower = false;
++
++    // ---- connectors (GLGizmoAdvancedCut::add_connector + apply_connectors_in_model)
++    CutConnectors connectors;
++    json          conn_out = json::array();
++    if (a.has("connectors")) {
++        const json &cj = a.get("connectors");
++        if (!cj.is_object()) throw AgentError("invalid_param", "`connectors` is {type, count, size_mm, depth_mm, ...}", "connectors");
++        std::string type_s = agent_lower(cj.value("type", std::string("plug")));
++        CutConnectorType type;
++        if (type_s == "plug") type = CutConnectorType::Plug;
++        else if (type_s == "dowel") type = CutConnectorType::Dowel;
++        else throw AgentError("invalid_param", "connector type is plug or dowel", "connectors.type");
++        std::string shape_s = agent_lower(cj.value("shape", std::string("circle")));
++        CutConnectorShape shape;
++        if (shape_s == "circle") shape = CutConnectorShape::Circle;
++        else if (shape_s == "square") shape = CutConnectorShape::Square;
++        else if (shape_s == "hexagon") shape = CutConnectorShape::Hexagon;
++        else if (shape_s == "triangle") shape = CutConnectorShape::Triangle;
++        else throw AgentError("invalid_param", "connector shape is circle, square, hexagon or triangle", "connectors.shape");
++        std::string style_s = agent_lower(cj.value("style", std::string("prism")));
++        CutConnectorStyle style = style_s == "frustum" ? CutConnectorStyle::Frustum : CutConnectorStyle::Prizm;
++        // The Cut tool's defaults: 2.5 mm wide, 3 mm deep, tolerances 0 / 10 %.
++        double size_mm  = cj.value("size_mm", 2.5);
++        double depth_mm = cj.value("depth_mm", 3.0);
++        double size_tol = cj.value("size_tolerance", 0.0);
++        double depth_tol = cj.value("depth_tolerance", double(CUT_TOLERANCE));
++        if (size_mm <= 0 || depth_mm <= 0) throw AgentError("invalid_param", "size_mm and depth_mm must be > 0", "connectors");
++
++        // section of the object in the plane frame: x,y on the plane, z along the normal
++        Transform3d plane_to_world = Geometry::translation_transform(center) * rotate_m;
++        std::vector<Vec3d> world_pts;
++        if (cj.contains("points")) {
++            if (!cj["points"].is_array()) throw AgentError("invalid_param", "`connectors.points` is [[x,y,z], ...] (plate mm)", "connectors.points");
++            for (const json &pt : cj["points"]) {
++                Vec3d w = parse_v3(pt, "connectors.points") + origin;
++                world_pts.push_back(w - normal * (w - center).dot(normal)); // onto the plane
++            }
++        } else {
++            int count = cj.value("count", 1);
++            if (count < 1 || count > 50) throw AgentError("invalid_param", "connectors.count must be 1..50", "connectors.count");
++            TriangleMesh local = wmesh;
++            local.transform(plane_to_world.inverse(), true);
++            MeshSlicingParamsEx params;
++            params.mode = MeshSlicingParams::SlicingMode::Regular;
++            std::vector<ExPolygons> slices = slice_mesh_ex(local.its, std::vector<float>{0.f}, params);
++            ExPolygons section = slices.empty() ? ExPolygons() : slices.front();
++            if (section.empty()) throw AgentError("failed", "couldn't compute the cut section for the connectors", "plane");
++            // keep a wall around each connector: its radius plus max(0.6 mm, 15 % of its size)
++            double clearance = size_mm * 0.5 + std::max(0.6, size_mm * 0.15);
++            std::vector<Vec2d> pts = auto_connector_points(section, count, clearance);
++            if (int(pts.size()) < count)
++                throw AgentError("invalid_param", "only " + std::to_string(pts.size()) + " connector(s) of " + std::to_string(size_mm) + " mm fit on the cut section", "connectors",
++                                 "Use fewer or smaller connectors, or give points.");
++            for (const Vec2d &q : pts) world_pts.push_back(plane_to_world * Vec3d(q.x(), q.y(), 0.));
++        }
++        const Vec3d inst_offset = mo->instances[0]->get_offset();
++        for (const Vec3d &w : world_pts) {
++            // frame of the gizmo's connectors: world minus the instance offset, on the cut plane
++            connectors.emplace_back(w - inst_offset, rotate_m, float(size_mm * 0.5), float(depth_mm), float(size_tol), float(depth_tol),
++                                    CutConnectorAttributes(type, style, shape));
++            conn_out.push_back(jv3(w - origin, 2));
++        }
++    }
++
++    // ---- perform (GLGizmoAdvancedCut::perform_cut)
++    const size_t before        = p.model().objects.size();
++    const size_t snapshot_time = p.get_active_snapshot_time();
++    bool         ok            = false;
++    ScopeGuard   rollback([&p, snapshot_time, &ok]() {
++        if (!ok) p.undo_redo_to(snapshot_time);
++    });
++    {
++        Plater::TakeSnapshot snapshot(&p, "Cut by Plane");
++        int        dowels_count   = 0;
++        const bool has_connectors = !connectors.empty();
++        if (has_connectors) {
++            mo->cut_connectors = connectors;
++            for (CutConnector &c : mo->cut_connectors) {
++                c.rotation_m = rotate_m;
++                if (c.attribs.type == CutConnectorType::Dowel) {
++                    if (c.attribs.style == CutConnectorStyle::Prizm) c.height *= 2;
++                    dowels_count++;
++                } else
++                    c.pos += normal * 0.5 * double(c.height);
++            }
++            mo->apply_cut_connectors(_u8L("Connector"));
++        }
++        ModelObjectCutAttributes attributes =
++            only_if(has_connectors ? true : keep_upper, ModelObjectCutAttribute::KeepUpper) |
++            only_if(has_connectors ? true : keep_lower, ModelObjectCutAttribute::KeepLower) |
++            only_if(has_connectors ? false : cut_to_parts, ModelObjectCutAttribute::CutToParts) |
++            only_if(place_upper, ModelObjectCutAttribute::PlaceOnCutUpper) | only_if(place_lower, ModelObjectCutAttribute::PlaceOnCutLower) |
++            only_if(flip_upper, ModelObjectCutAttribute::FlipUpper) | only_if(flip_lower, ModelObjectCutAttribute::FlipLower) |
++            only_if(dowels_count > 0, ModelObjectCutAttribute::CreateDowels) |
++            only_if(!has_connectors && mo->cut_id.id().invalid(), ModelObjectCutAttribute::InvalidateCutInfo);
++        cut_update_object_cut_id(mo->cut_id, attributes, dowels_count);
++        const CutObjectBase cut_id = mo->cut_id;
++
++        // the cut matrix: centre relative to the instance offset, then the plane rotation (get_cut_matrix)
++        Transform3d cut_matrix = Geometry::translation_transform(center - mo->instances[0]->get_offset()) * rotate_m;
++        Cut         cut(mo, 0, cut_matrix, attributes);
++        cut.set_offset_for_two_part = true;
++        const ModelObjectPtrs &new_objects = cut.perform_with_plane();
++        if (new_objects.empty()) throw AgentError("failed", "the cut produced nothing", "plane", "Check that the plane crosses the object.");
++        p.apply_cut_object_to_model(id, new_objects);
++        cut_synchronize_model_after_cut(p.model(), cut_id);
++        ok = true;
++    }
++    json r;
++    r["objects"] = objects_from(before - 1);
++    if (!conn_out.empty()) r["connectors"] = conn_out;
++    r["plane"] = {{"point", jv3(center - origin, 2)}, {"normal", jv3(normal, 4)}};
++    return r;
++}
++
++// ---------------------------------------------------------------- boolean (GLGizmoMeshBoolean)
++
++// BooleanOperationEngine::create_result_volume (private): the world result mapped into the target's frame.
++ModelVolume *boolean_result_volume(ModelObject *target, const TriangleMesh &result_world, const ModelVolume *source, const Transform3d *source_world)
++{
++    TriangleMesh local = result_world;
++    Transform3d  inst  = (!target->instances.empty() && target->instances[0]) ? target->instances[0]->get_transformation().get_matrix() : Transform3d::Identity();
++    Transform3d  to_local = source_world ? source_world->inverse() : (inst * source->get_transformation().get_matrix()).inverse();
++    local.transform(to_local, true);
++    ModelVolume *nv = target->add_volume(std::move(local), source->type(), false);
++    nv->name        = source->name + "_Boolean";
++    nv->set_new_unique_id();
++    if (source->get_object() == target || !source->is_model_part()) nv->config.apply(source->config);
++    nv->set_type(ModelVolumeType::MODEL_PART);
++    nv->set_material_id(source->material_id());
++    nv->set_transformation(source->get_transformation());
++    if (source->is_assemble_initialized()) nv->set_assemble_transformation(source->get_assemble_transformation());
++    else nv->set_assemble_transformation(nv->get_transformation());
++    return nv;
++}
++
++AgentReply do_object_boolean(const AgentArgs &a)
++{
++    std::string op = agent_lower(a.str_or("op", ""));
++    std::string opts;
++    if (op == "union") opts = "UNION";
++    else if (op == "difference" || op == "subtract" || op == "minus") op = "difference", opts = "A_NOT_B";
++    else if (op == "intersection" || op == "intersect") op = "intersection", opts = "INTERSECTION";
++    else throw AgentError("invalid_param", "`op` is union, difference or intersection", "op");
++    bool keep = a.boolean_or("keep_original", false);
++
++    // ---- gather the operands on the GUI thread (world-baked meshes, as prepare_job_data)
++    struct Operand { const ModelVolume *vol; Transform3d world; TriangleMesh mesh; };
++    std::vector<Operand> A, B;
++    bool                 part_mode = false;
++    ModelObject         *obj_a = nullptr, *obj_b = nullptr;
++    size_t               id_a = 0;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        id_a      = agent_object_index(a);
++        model_require_idle(p);
++        close_gizmos(p);
++        obj_a = p.model().objects[id_a];
++        if (obj_a->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++        auto add = [](std::vector<Operand> &dst, const ModelObject *mo, const ModelVolume *v) {
++            Transform3d w = mo->instances[0]->get_matrix() * v->get_matrix();
++            TriangleMesh m = v->mesh();
++            m.transform(w, true);
++            dst.push_back({v, w, std::move(m)});
++        };
++        if (a.has("with")) {
++            size_t id_b = agent_object_index(a, "with");
++            if (id_b == id_a) throw AgentError("invalid_param", "`with` must be another object", "with", "For two parts of one object use part + with_part.");
++            obj_b = p.model().objects[id_b];
++            if (obj_b->instances.empty()) throw AgentError("invalid_state", "object `with` has no instance", "with");
++            for (const ModelVolume *v : obj_a->volumes) if (v->is_model_part()) add(A, obj_a, v);
++            for (const ModelVolume *v : obj_b->volumes) if (v->is_model_part()) add(B, obj_b, v);
++            agent_select_objects({id_a, id_b});
++        } else if (a.has("part") && a.has("with_part")) {
++            part_mode = true;
++            int pa = a.int_or("part", -1), pb = a.int_or("with_part", -1);
++            int n  = int(obj_a->volumes.size());
++            if (pa < 0 || pa >= n) throw AgentError("invalid_param", "no part " + std::to_string(pa), "part", "Part indices are listed under parts in project_objects.");
++            if (pb < 0 || pb >= n || pb == pa) throw AgentError("invalid_param", "no other part " + std::to_string(pb), "with_part");
++            for (int pi : {pa, pb})
++                if (!obj_a->volumes[pi]->is_model_part())
++                    throw AgentError("invalid_param", "part " + std::to_string(pi) + " is not a printable part (modifiers, negative parts and blockers don't take part in booleans)", pi == pa ? "part" : "with_part");
++            add(A, obj_a, obj_a->volumes[pa]);
++            add(B, obj_a, obj_a->volumes[pb]);
++            select_single_instance(id_a);
++        } else
++            throw AgentError("invalid_param", "give `with` (another object) or `part` + `with_part` (two parts of this object)", "with");
++        if (A.empty() || B.empty()) throw AgentError("invalid_state", "an operand has no printable part");
++    });
++
++    // ---- compute (MeshBoolean::make_boolean, the gizmo's backend), off the GUI thread
++    std::vector<const TriangleMesh *> opa, opb;
++    for (auto &o : A) opa.push_back(&o.mesh);
++    for (auto &o : B) opb.push_back(&o.mesh);
++    std::vector<TriangleMesh> dst;
++    bool                      failed = false;
++    try {
++        MeshBoolean::make_boolean({opa, opb}, dst, opts, nullptr, nullptr, [&failed]() { failed = true; });
++    } catch (const std::exception &e) {
++        throw AgentError("failed", std::string("the boolean failed: ") + e.what(), "", "Check that both meshes are closed (manifold).");
++    }
++    TriangleMesh result;
++    for (auto &m : dst) result.merge(m);
++    if (failed || result.empty())
++        throw AgentError("failed", op == "union" ? "the union failed" : "the result is empty (do the operands overlap?)", "",
++                         "Both operands must be closed meshes; for difference/intersection they must overlap.");
++
++    // ---- write back (GLGizmoMeshBoolean::apply_boolean_result_from_job)
++    json r;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        Plater::TakeSnapshot snapshot(&p, "Bool execution");
++        Plater::SuppressSnapshots suppress(&p);
++        auto   *ol      = wxGetApp().obj_list();
++        size_t  tris_in = 0;
++        for (auto &o : A) tris_in += o.mesh.its.indices.size();
++        for (auto &o : B) tris_in += o.mesh.its.indices.size();
++        ModelObject *result_obj = nullptr;
++        if (part_mode && !keep) {
++            int idx = index_of_object(obj_a);
++            ModelVolume *src = const_cast<ModelVolume *>(A[0].vol);
++            ModelVolume *tool = const_cast<ModelVolume *>(B[0].vol);
++            boolean_result_volume(obj_a, result, src, &A[0].world);
++            auto vi = std::find(obj_a->volumes.begin(), obj_a->volumes.end(), src);
++            if (vi != obj_a->volumes.end()) obj_a->delete_volume(size_t(vi - obj_a->volumes.begin()));
++            auto ti = std::find(obj_a->volumes.begin(), obj_a->volumes.end(), tool);
++            AgentModalScope yes(wxID_YES);
++            if (ti != obj_a->volumes.end()) ol->delete_from_model_and_list({ItemForDelete(ItemType::itVolume, idx, int(ti - obj_a->volumes.begin()))});
++            obj_a->invalidate_bounding_box();
++            obj_a->ensure_on_bed();
++            ol->update_info_items(idx);
++            ol->reorder_volumes_and_get_selection(idx);
++            ol->changed_object(idx);
++            result_obj = obj_a;
++        } else {
++            Model       &model = p.model();
++            ModelObject *nobj  = model.add_object();
++            nobj->name         = obj_a->name + "_Boolean";
++            nobj->config.assign_config(obj_a->config);
++            if (part_mode) {
++                for (const ModelInstance *inst : obj_a->instances) if (inst) nobj->add_instance(*inst);
++            } else
++                nobj->add_instance(*obj_a->instances[0]);
++            for (ModelInstance *inst : nobj->instances)
++                if (inst && !inst->is_assemble_initialized()) inst->set_assemble_transformation(inst->get_transformation());
++            ModelVolume *nv = boolean_result_volume(nobj, result, A[0].vol, part_mode ? &A[0].world : nullptr);
++            if (part_mode) nv->config.apply(A[0].vol->config);
++            if (!keep) {
++                std::vector<ItemForDelete> items;
++                std::set<int>              idxs;
++                idxs.insert(index_of_object(obj_a));
++                if (obj_b) idxs.insert(index_of_object(obj_b));
++                for (int i : idxs) if (i >= 0) items.emplace_back(ItemType::itObject, i, -1);
++                // deleting the inputs was asked for: confirm "delete a part of a cut object" warnings
++                AgentModalScope yes(wxID_YES);
++                ol->delete_from_model_and_list(items);
++            }
++            nobj->ensure_on_bed();
++            int ni = index_of_object(nobj);
++            ol->add_object_to_list(size_t(ni));
++            ol->update_info_items(size_t(ni));
++            result_obj = nobj;
++        }
++        p.update();
++        int ri = index_of_object(result_obj);
++        r["op"]     = op;
++        r["object"] = agent_object_json(size_t(ri));
++        r["triangles_in"]  = tris_in;
++        r["triangles_out"] = result.its.indices.size();
++        r["volume_mm3"]    = rnd(std::abs(its_volume(result.its)), 2);
++        r["objects"]       = p.model().objects.size();
++        r["painting_kept"] = false;
++    });
++    return r;
++}
++
++// ---------------------------------------------------------------- simplify (GLGizmoSimplify::apply_simplify)
++
++bool volume_has_painting(const ModelVolume &mv)
++{
++    return mv.is_mm_painted() || mv.is_fdm_support_painted() || mv.is_seam_painted() || mv.is_fuzzy_skin_facets_painted();
++}
++
++AgentReply do_object_simplify(const AgentArgs &a)
++{
++    struct Job
++    {
++        ModelVolume         *vol = nullptr;
++        indexed_triangle_set its;
++        uint32_t             count     = 0;
++        float                max_error = std::numeric_limits<float>::max();
++        bool                 use_count = false;
++        size_t               before    = 0;
++        PaintKeepPrepared    paint;
++        bool                 keep_paint = false;
++    };
++    std::vector<Job> jobs;
++    size_t           id = 0;
++    std::string      mode;
++    bool             keep_paint_arg = a.boolean_or("keep_painting", true);
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        id        = agent_object_index(a);
++        model_require_idle(p);
++        close_gizmos(p);
++        ModelObject *mo = p.model().objects[id];
++        std::vector<ModelVolume *> vols;
++        if (a.has("part")) {
++            int part = a.int_or("part", -1);
++            if (part < 0 || part >= int(mo->volumes.size())) throw AgentError("invalid_param", "no part " + std::to_string(part), "part");
++            vols.push_back(mo->volumes[part]);
++        } else
++            for (ModelVolume *v : mo->volumes) if (v->is_model_part()) vols.push_back(v);
++        size_t total = 0;
++        for (ModelVolume *v : vols) total += v->mesh().its.indices.size();
++        if (total == 0) throw AgentError("invalid_state", "the object has no triangles");
++        const json &t = a.get("target");
++        if (!t.is_object()) throw AgentError("invalid_param", "`target` is {triangles: N}, {ratio: 0..1} or {quality: ...}", "target");
++        for (ModelVolume *v : vols) {
++            Job j;
++            j.vol    = v;
++            j.its    = v->mesh().its;
++            j.before = v->mesh().its.indices.size();
++            if (t.contains("triangles")) {
++                double n = t["triangles"].get<double>();
++                if (n < 4) throw AgentError("invalid_param", "target.triangles must be >= 4", "target");
++                j.use_count = true;
++                j.count     = uint32_t(std::max(4.0, std::round(n * double(j.before) / double(total))));
++                mode        = "triangles";
++            } else if (t.contains("ratio")) {
++                double r = t["ratio"].get<double>();
++                if (r <= 0 || r >= 1) throw AgentError("invalid_param", "target.ratio is the fraction of triangles to keep, between 0 and 1", "target");
++                j.use_count = true;
++                j.count     = uint32_t(std::max(4.0, std::round(double(j.before) * r)));
++                mode        = "ratio";
++            } else if (t.contains("quality")) {
++                // the Simplify dialog's detail levels: Extra high, High, Medium, Low, Extra low
++                std::string q = agent_lower(t["quality"].get<std::string>());
++                if (q == "extra_high" || q == "very_high") j.max_error = 1e-3f;
++                else if (q == "high") j.max_error = 1e-2f;
++                else if (q == "medium") j.max_error = 0.1f;
++                else if (q == "low") j.max_error = 0.5f;
++                else if (q == "extra_low" || q == "very_low") j.max_error = 1.f;
++                else throw AgentError("invalid_param", "quality is extra_high, high, medium, low or extra_low", "target");
++                mode = "quality";
++            } else
++                throw AgentError("invalid_param", "`target` is {triangles: N}, {ratio: 0..1} or {quality: ...}", "target");
++            if (j.use_count && j.count >= j.before) continue; // nothing to remove
++            j.keep_paint = keep_paint_arg && volume_has_painting(*v);
++            jobs.push_back(std::move(j));
++        }
++    });
++
++    // decimate (and re-project painting) off the GUI thread, as the gizmo's worker does
++    for (Job &j : jobs) {
++        float err = j.max_error;
++        its_quadric_edge_collapse(j.its, j.use_count ? j.count : 0, &err);
++        if (j.keep_paint) {
++            TriangleMesh nm(j.its);
++            const ModelVolume *cv = j.vol;
++            if (!cv->reproject_paint_keep(nm, j.paint)) j.keep_paint = false;
++            j.paint.mesh = std::move(nm);
++        }
++    }
++
++    json r;
++    agent_gui([&]() {
++        Plater      &p  = agent_plater();
++        ModelObject *mo = p.model().objects.at(id);
++        size_t before = 0, after = 0;
++        for (ModelVolume *v : mo->volumes) if (v->is_model_part()) before += v->mesh().its.indices.size();
++        if (!jobs.empty()) {
++            p.take_snapshot(GUI::format("Simplify %1%", jobs.size() == 1 ? jobs[0].vol->name : mo->name));
++            for (Job &j : jobs) {
++                ModelVolume *mv = j.vol;
++                if (std::find(mo->volumes.begin(), mo->volumes.end(), mv) == mo->volumes.end()) continue;
++                if (j.keep_paint)
++                    mv->commit_mesh_keep_paint(std::move(j.paint));
++                else {
++                    mv->supported_facets.reset();
++                    mv->seam_facets.reset();
++                    mv->mmu_segmentation_facets.reset();
++                    mv->fuzzy_skin_facets.reset();
++                    mv->set_mesh(TriangleMesh(std::move(j.its)));
++                }
++                mv->calculate_convex_hull();
++                mv->invalidate_convex_hull_2d();
++                mv->set_new_unique_id();
++            }
++            mo->invalidate_bounding_box();
++            mo->ensure_on_bed();
++            p.changed_mesh(int(id));
++            wxGetApp().obj_list()->update_item_error_icon(int(id), -1);
++        }
++        for (ModelVolume *v : mo->volumes) if (v->is_model_part()) after += v->mesh().its.indices.size();
++        r = {{"id", id}, {"mode", mode}, {"triangles_before", before}, {"triangles_after", after},
++             {"ratio", before ? rnd(double(after) / double(before), 4) : 1.0}, {"object", agent_object_json(id)}};
++        if (jobs.empty()) r["note"] = "nothing to simplify: the target is not below the current triangle count";
++    });
++    return r;
++}
++
++// ---------------------------------------------------------------- measure (GLGizmoMeasure's Measure:: library)
++
++struct MeasuredObject
++{
++    size_t                              id;
++    Vec3d                               origin;
++    TriangleMesh                        mesh; // world
++    std::unique_ptr<Measure::Measuring> measuring;
++    std::unique_ptr<AABBMesh>           aabb;
++    Measure::Measuring &m()
++    {
++        if (!measuring) measuring = std::make_unique<Measure::Measuring>(mesh.its);
++        return *measuring;
++    }
++    AABBMesh &tree()
++    {
++        if (!aabb) aabb = std::make_unique<AABBMesh>(mesh.its);
++        return *aabb;
++    }
++};
++
++json feature_json(const Measure::SurfaceFeature &f, const Vec3d &origin)
++{
++    using T = Measure::SurfaceFeatureType;
++    json j;
++    switch (f.get_type()) {
++    case T::Point: j = {{"type", "vertex"}, {"point", jv3(f.get_point() - origin)}}; break;
++    case T::Edge: {
++        auto [s, e] = f.get_edge();
++        j = {{"type", "edge"}, {"from", jv3(s - origin)}, {"to", jv3(e - origin)}, {"length", rnd((e - s).norm())}};
++        break;
++    }
++    case T::Circle: {
++        auto [c, r, n] = f.get_circle();
++        j = {{"type", "circle"}, {"center", jv3(c - origin)}, {"radius", rnd(r)}, {"diameter", rnd(2 * r)}, {"normal", jv3(n, 4)}};
++        break;
++    }
++    case T::Plane: {
++        auto [idx, n, c] = f.get_plane();
++        j = {{"type", "face"}, {"normal", jv3(n.normalized(), 4)}, {"center", jv3(c - origin)}};
++        break;
++    }
++    default: j = {{"type", "undefined"}};
++    }
++    return j;
++}
++
++double plane_area(Measure::Measuring &m, int plane, const indexed_triangle_set &its)
++{
++    double a = 0;
++    for (int f : m.get_plane_triangle_indices(plane)) {
++        const auto &t = its.indices[f];
++        const Vec3d p0 = its.vertices[t[0]].cast<double>(), p1 = its.vertices[t[1]].cast<double>(), p2 = its.vertices[t[2]].cast<double>();
++        a += 0.5 * (p1 - p0).cross(p2 - p0).norm();
++    }
++    return a;
++}
++
++// GLGizmoMeasure::update_world_plane_features: get_measurement() needs a face's edges (circle/edge
++// against a face). The mesh is already in world coordinates, so no transformation.
++void attach_plane_features(Measure::Measuring &m, Measure::SurfaceFeature &f)
++{
++    if (f.get_type() != Measure::SurfaceFeatureType::Plane) return;
++    auto [idx, n, c] = f.get_plane();
++    f.plane_indices        = const_cast<std::vector<int> *>(&m.get_plane_triangle_indices(idx));
++    f.world_plane_features = std::make_shared<std::vector<Measure::SurfaceFeature>>(m.get_plane_features(unsigned(idx)));
++    f.world_tran           = Transform3d::Identity();
++}
++
++// A feature picked by rule: {id, face: top|bottom|front|back|left|right|largest} or
++// {id, point: [x,y,z] (plate mm, on/near the surface), feature?: auto|face|edge|vertex|circle}.
++Measure::SurfaceFeature pick_feature(MeasuredObject &mo, const json &spec, const char *param, json &desc)
++{
++    Measure::Measuring &m   = mo.m();
++    const auto         &its = mo.mesh.its;
++    if (spec.contains("face")) {
++        std::string face = agent_lower(spec["face"].get<std::string>());
++        int         n    = m.get_num_of_planes();
++        int         best = -1;
++        if (face == "largest") {
++            double ba = -1;
++            for (int i = 0; i < n; ++i) {
++                double ar = plane_area(m, i, its);
++                if (ar > ba) ba = ar, best = i;
++            }
++        } else {
++            const Vec3d dir   = face_dir(face, param);
++            double      bestp = -std::numeric_limits<double>::max(), besta = 0;
++            for (int i = 0; i < n; ++i) {
++                const auto &f = m.get_plane_features(i).back();
++                auto [idx, nrm, c] = f.get_plane();
++                if (nrm.normalized().dot(dir) < std::cos(10. * M_PI / 180.)) continue;
++                double pos = c.dot(dir), ar = plane_area(m, i, its);
++                // the outermost face on that side; among faces at the same level the largest
++                if (pos > bestp + 1e-3 || (std::abs(pos - bestp) <= 1e-3 && ar > besta)) bestp = pos, besta = ar, best = i;
++            }
++        }
++        if (best < 0) throw AgentError("not_found", "object " + std::to_string(mo.id) + " has no flat face facing " + face, param, "Use point: [x,y,z] on the surface instead.");
++        Measure::SurfaceFeature f = m.get_plane_features(best).back();
++        attach_plane_features(m, f);
++        desc = feature_json(f, mo.origin);
++        desc["area_mm2"] = rnd(plane_area(m, best, its), 2);
++        return f;
++    }
++    if (spec.contains("point")) {
++        Vec3d p = parse_v3(spec["point"], param) + mo.origin;
++        int   face_idx = -1;
++        Vec3d closest;
++        double d2 = mo.tree().squared_distance(p, face_idx, closest);
++        if (face_idx < 0) throw AgentError("not_found", "no surface near the point", param);
++        std::string want = agent_lower(spec.value("feature", std::string("auto")));
++        std::optional<Measure::SurfaceFeature> f;
++        if (want == "auto") f = m.get_feature(size_t(face_idx), closest, Transform3d::Identity(), false);
++        else if (want == "face" || want == "plane") f = m.get_feature(size_t(face_idx), closest, Transform3d::Identity(), true);
++        else {
++            // nearest feature of that kind on the face's flat region
++            using T = Measure::SurfaceFeatureType;
++            std::optional<Measure::SurfaceFeature> plane = m.get_feature(size_t(face_idx), closest, Transform3d::Identity(), true);
++            if (!plane) throw AgentError("not_found", "no feature at the point", param);
++            auto [pidx, n_, c_] = plane->get_plane();
++            const auto &feats = m.get_plane_features(unsigned(pidx));
++            double bestd = std::numeric_limits<double>::max();
++            Measure::SurfaceFeature pt(closest);
++            for (const auto &cf : feats) {
++                if (want == "vertex" && cf.get_type() == T::Edge) {
++                    auto [s, e] = cf.get_edge();
++                    for (const Vec3d &q : {s, e})
++                        if ((q - closest).norm() < bestd) bestd = (q - closest).norm(), f = Measure::SurfaceFeature(q);
++                    continue;
++                }
++                if ((want == "edge" && cf.get_type() == T::Edge) || (want == "circle" && cf.get_type() == T::Circle)) {
++                    auto res = Measure::get_measurement(cf, pt);
++                    double d = res.distance_strict ? res.distance_strict->dist : (res.distance_infinite ? res.distance_infinite->dist : 1e9);
++                    if (d < bestd) bestd = d, f = cf;
++                }
++            }
++            if (!f) throw AgentError("not_found", "no " + want + " on the face at that point", param, "Try feature: auto, or another point.");
++        }
++        if (!f) throw AgentError("not_found", "no feature at the point", param);
++        attach_plane_features(m, *f);
++        desc = feature_json(*f, mo.origin);
++        desc["distance_from_point"] = rnd(std::sqrt(d2));
++        return *f;
++    }
++    throw AgentError("invalid_param", std::string("`") + param + "` needs face or point", param);
++}
++
++AgentReply do_object_measure(const AgentArgs &a)
++{
++    Plater &p = agent_plater();
++    std::map<size_t, std::unique_ptr<MeasuredObject>> cache;
++    auto get = [&](size_t id) -> MeasuredObject & {
++        auto &slot = cache[id];
++        if (!slot) {
++            slot         = std::make_unique<MeasuredObject>();
++            slot->id     = id;
++            slot->origin = object_plate_origin(id);
++            slot->mesh   = object_world_mesh(p.model().objects[id]);
++            if (slot->mesh.empty()) throw AgentError("invalid_state", "object " + std::to_string(id) + " has no printable geometry");
++        }
++        return *slot;
++    };
++    auto obj_id = [&](const json &j, const char *param) -> size_t {
++        json   wrap = json::object();
++        wrap["id"]  = j.contains("id") ? j["id"] : json();
++        AgentArgs aa(wrap);
++        return agent_object_index(aa, "id");
++    };
++    json r = json::object();
++    if (a.has("id")) {
++        size_t          id = agent_object_index(a);
++        MeasuredObject &o  = get(id);
++        BoundingBoxf3   bb = o.mesh.bounding_box();
++        r["object"] = {{"id", id},
++                       {"name", p.model().objects[id]->name},
++                       {"size_mm", jv3(bb.size())},
++                       {"bbox_min", jv3(bb.min - o.origin)},
++                       {"bbox_max", jv3(bb.max - o.origin)},
++                       {"center", jv3(bb.center() - o.origin)},
++                       {"volume_mm3", rnd(std::abs(its_volume(o.mesh.its)), 2)},
++                       {"surface_area_mm2", rnd(its_area(o.mesh.its), 2)},
++                       {"triangles", o.mesh.its.indices.size()}};
++        if (a.has("to")) {
++            size_t to = agent_object_index(a, "to");
++            if (to == id) throw AgentError("invalid_param", "`to` must be another object", "to");
++            MeasuredObject &b   = get(to);
++            BoundingBoxf3   bbb = b.mesh.bounding_box();
++            // nearest points: every vertex of each mesh against the other surface
++            double best = std::numeric_limits<double>::max();
++            Vec3d  pa, pb;
++            auto   scan = [&](MeasuredObject &from, MeasuredObject &onto, bool swap) {
++                for (const auto &v : from.mesh.its.vertices) {
++                    int   fi;
++                    Vec3d c;
++                    double d2 = onto.tree().squared_distance(v.cast<double>(), fi, c);
++                    if (d2 < best) {
++                        best = d2;
++                        if (swap) pa = c, pb = v.cast<double>();
++                        else pa = v.cast<double>(), pb = c;
++                    }
++                }
++            };
++            scan(o, b, false);
++            scan(b, o, true);
++            Vec3d gap(std::max({0., bbb.min.x() - bb.max.x(), bb.min.x() - bbb.max.x()}), std::max({0., bbb.min.y() - bb.max.y(), bb.min.y() - bbb.max.y()}),
++                      std::max({0., bbb.min.z() - bb.max.z(), bb.min.z() - bbb.max.z()}));
++            r["between"] = {{"id", id},
++                            {"to", to},
++                            {"min_distance", rnd(std::sqrt(best))},
++                            {"from_point", jv3(pa - o.origin)},
++                            {"to_point", jv3(pb - b.origin)},
++                            {"center_distance", rnd((bbb.center() - bb.center()).norm())},
++                            {"center_delta", jv3(bbb.center() - bb.center())},
++                            {"bbox_gap", jv3(gap)},
++                            {"bbox_overlap", gap.isZero(1e-9)}};
++        }
++    }
++    if (a.has("a") || a.has("b")) {
++        if (!a.has("a") || !a.has("b")) throw AgentError("invalid_param", "give both `a` and `b` features", a.has("a") ? "b" : "a");
++        const json &ja = a.get("a"), &jb = a.get("b");
++        if (!ja.is_object() || !jb.is_object()) throw AgentError("invalid_param", "`a` and `b` are {id, face} or {id, point, feature?}", "a");
++        json da, db;
++        MeasuredObject &oa = get(obj_id(ja, "a"));
++        Measure::SurfaceFeature fa = pick_feature(oa, ja, "a", da);
++        MeasuredObject &ob = get(obj_id(jb, "b"));
++        Measure::SurfaceFeature fb = pick_feature(ob, jb, "b", db);
++        Measure::MeasurementResult res = Measure::get_measurement(fa, fb, true);
++        json m = {{"a", da}, {"b", db}};
++        auto dist = [&](const Measure::DistAndPoints &d) { return json{{"distance", rnd(d.dist)}, {"from", jv3(d.from - oa.origin)}, {"to", jv3(d.to - ob.origin)}}; };
++        if (res.distance_strict) m["distance"] = dist(*res.distance_strict);
++        if (res.distance_infinite) m["distance_infinite"] = dist(*res.distance_infinite);
++        if (res.distance_xyz) m["distance_xyz"] = jv3(res.distance_xyz->cwiseAbs());
++        if (res.angle) m["angle_deg"] = rnd(res.angle->angle * 180. / M_PI, 3);
++        // parallel faces: the gizmo reports their distance (infinite) and an angle of 0
++        if (!res.angle && fa.get_type() == Measure::SurfaceFeatureType::Plane && fb.get_type() == Measure::SurfaceFeatureType::Plane) {
++            auto [ia, na, ca] = fa.get_plane();
++            auto [ib, nb, cb] = fb.get_plane();
++            double c = std::clamp(na.normalized().dot(nb.normalized()), -1., 1.);
++            m["angle_deg"] = rnd(std::acos(std::abs(c)) * 180. / M_PI, 3);
++        }
++        r["features"] = m;
++    }
++    if (r.empty()) throw AgentError("invalid_param", "give `id` (dimensions, + `to` for the distance to another object) or features `a` and `b`", "id");
++    r["units"] = "mm, mm2, mm3, degrees; points in plate coordinates";
++    return r;
++}
++
++// ---------------------------------------------------------------- brim ears (GLGizmoBrimEars)
++
++// GLGizmoBrimEars::first_layer_slicer: the object's outline at 0.1 mm (parts minus negative parts), world coords.
++ExPolygons brim_first_layer(const ModelObject *mo)
++{
++    std::vector<float>  slice_height(1, 0.1f);
++    MeshSlicingParamsEx params;
++    params.mode           = MeshSlicingParams::SlicingMode::Regular;
++    params.closing_radius = 0.1f;
++    params.extra_offset   = 0.05f;
++    params.resolution     = 0.01;
++    ExPolygons part_ex, negative_ex;
++    Transform3d inst = mo->instances[0]->get_matrix();
++    for (const ModelVolume *v : mo->volumes) {
++        if (v->type() != ModelVolumeType::MODEL_PART && v->type() != ModelVolumeType::NEGATIVE_VOLUME) continue;
++        indexed_triangle_set its = v->mesh().its;
++        if (its.indices.empty()) continue;
++        MeshSlicingParamsEx pex(params);
++        pex.trafo = pex.trafo * (inst * v->get_matrix());
++        if (pex.trafo.rotation().determinant() < 0.) its_flip_triangles(its);
++        ExPolygons sl = slice_mesh_ex(its, slice_height, pex).front();
++        if (v->type() == ModelVolumeType::MODEL_PART) part_ex = union_ex(part_ex, sl);
++        else negative_ex = union_ex(negative_ex, sl);
++    }
++    return diff_ex(part_ex, negative_ex);
++}
++
++// GLGizmoBrimEars::generate_points
++Points brim_generate_points(Polygon &obj_polygon, float ear_detection_length, float brim_ears_max_angle, bool is_outer)
++{
++    const coordf_t angle_threshold = (180 - brim_ears_max_angle) * PI / 180.0;
++    Points         pt_ears;
++    if (ear_detection_length > 0) {
++        double detect_length = ear_detection_length / SCALING_FACTOR;
++        Points points        = obj_polygon.points;
++        points.push_back(points.front());
++        points = MultiPoint::_douglas_peucker(points, detect_length);
++        if (points.size() > 4) points.erase(points.end() - 1);
++        obj_polygon.points = points;
++    }
++    append(pt_ears, is_outer ? obj_polygon.convex_points(angle_threshold) : obj_polygon.concave_points(angle_threshold));
++    return pt_ears;
++}
++
++json brim_points_json(const ModelObject *mo, const Vec3d &origin)
++{
++    json        arr   = json::array();
++    Transform3d trafo = mo->instances[0]->get_matrix();
++    for (const BrimPoint &bp : mo->brim_points) {
++        Vec3d w = trafo * bp.pos.cast<double>();
++        arr.push_back({{"x", rnd(w.x() - origin.x(), 2)}, {"y", rnd(w.y() - origin.y(), 2)}, {"diameter_mm", rnd(bp.head_front_radius * 2, 2)}});
++    }
++    return arr;
++}
++
++void brim_points_changed(Plater &p, ModelObject *mo, size_t id)
++{
++    // GLGizmoBrimEars::update_model_object
++    p.mark_project_dirty();
++    p.canvas3D()->post_event(SimpleEvent(EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS));
++    wxGetApp().obj_list()->changed_object(int(id));
++    p.canvas3D()->set_as_dirty();
++}
++
++AgentReply do_object_brim_ears(const AgentArgs &a)
++{
++    Plater &p  = agent_plater();
++    size_t  id = agent_object_index(a);
++    model_require_idle(p);
++    ModelObject *mo = p.model().objects[id];
++    if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++    close_gizmos(p);
++    select_single_instance(id);
++    const Vec3d origin = object_plate_origin(id);
++
++    // ear size: the gizmo's default head diameter (16 x first-layer line width), or diameter_mm
++    const DynamicPrintConfig &print_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
++    float default_diameter = float(print_cfg.get_abs_value("initial_layer_line_width") * 16.0);
++    float diameter         = float(a.num_or("diameter_mm", default_diameter));
++    if (diameter <= 0) throw AgentError("invalid_param", "diameter_mm must be > 0", "diameter_mm");
++    float max_angle  = float(a.num_or("max_angle_deg", 125.0));   // gizmo default
++    float detection  = float(a.num_or("detection_length_mm", 1.0)); // gizmo default "detection radius"
++    bool  replace    = a.boolean_or("replace", false);
++    bool  set_type   = a.boolean_or("set_brim_type", true);
++
++    Transform3d trsf = mo->instances[0]->get_matrix();
++    Plater::TakeSnapshot snapshot(&p, a.has("points") ? "Add brim ear" : "Auto generate brim ear");
++    if (replace) mo->brim_points.clear();
++    size_t before = mo->brim_points.size();
++    auto add_point = [&](const Vec3d &world) {
++        Vec3d     object_pos = trsf.inverse() * world;
++        BrimPoint pt(object_pos.cast<float>(), diameter / 2.f);
++        for (const BrimPoint &e : mo->brim_points) if (e == pt) return;
++        mo->brim_points.emplace_back(pt);
++    };
++    if (a.has("points")) {
++        const json &pts = a.get("points");
++        if (!pts.is_array()) throw AgentError("invalid_param", "`points` is [[x, y], ...] in plate mm", "points");
++        for (const json &q : pts) {
++            Vec3d v = q.is_array() && q.size() == 2 ? Vec3d(q[0].get<double>(), q[1].get<double>(), 0.) : parse_v3(q, "points");
++            add_point(Vec3d(v.x() + origin.x(), v.y() + origin.y(), -0.0001));
++        }
++    } else {
++        // GLGizmoBrimEars::auto_generate
++        ExPolygons first_layer = brim_first_layer(mo);
++        if (first_layer.empty()) throw AgentError("invalid_state", "the object doesn't touch the bed", "id", "Brim ears go on the first layer; drop the object onto the bed first.");
++        for (const ExPolygon &ex_poly : first_layer) {
++            Polygon  out_poly   = ex_poly.contour;
++            Polygons inner_poly = ex_poly.holes;
++            polygons_reverse(inner_poly);
++            for (Point &pt : brim_generate_points(out_poly, detection, max_angle, true)) add_point(Vec3d(pt.x() * SCALING_FACTOR, pt.y() * SCALING_FACTOR, -0.0001));
++            for (Polygon &pl : inner_poly)
++                for (Point &pt : brim_generate_points(pl, detection, max_angle, false)) add_point(Vec3d(pt.x() * SCALING_FACTOR, pt.y() * SCALING_FACTOR, -0.0001));
++        }
++    }
++    // The gizmo's "Set the brim type of this object to painted" link: ears only print with brim_type = painted.
++    bool type_set = false;
++    const DynamicPrintConfig &glb = print_cfg;
++    BrimType cur = mo->config.has("brim_type") ? BrimType(mo->config.option("brim_type")->getInt()) : glb.opt_enum<BrimType>("brim_type");
++    if (set_type && cur != btBrimEars) {
++        mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btBrimEars));
++        wxGetApp().obj_list()->object_config_options_changed({mo, nullptr});
++        type_set = true;
++        cur      = btBrimEars;
++    }
++    brim_points_changed(p, mo, id);
++    json r = {{"id", id}, {"added", mo->brim_points.size() - std::min(before, mo->brim_points.size())}, {"count", mo->brim_points.size()},
++              {"ears", brim_points_json(mo, origin)}, {"brim_type_painted", cur == btBrimEars}};
++    if (type_set) r["note"] = "set the object's brim_type to painted (brim ears only print with it)";
++    if (cur != btBrimEars) r["warning"] = "brim_type is not painted: the ears won't print (set_brim_type=true or object_settings_set brim_type painted)";
++    return r;
++}
++
++// ---------------------------------------------------------------- text (GLGizmoText)
++
++// Same as GLGizmoText.cpp's file-local TextDataBase: the text's glyph shapes from the font + configuration.
++class AgentTextData : public Emboss::DataBase
++{
++public:
++    AgentTextData(Emboss::DataBase &&parent, const Slic3r::Emboss::FontFileWithCache &font_file, TextConfiguration &&tc, const EmbossProjection &projection)
++        : Emboss::DataBase(std::move(parent)), m_font_file(font_file), m_text_configuration(std::move(tc))
++    {
++        shape.projection = projection;
++        shape.scale      = Slic3r::Emboss::get_text_shape_scale(m_text_configuration.style.prop, *m_font_file.font_file);
++    }
++    EmbossShape &create_shape() override
++    {
++        if (!shape.shapes_with_ids.empty()) return shape;
++        std::wstring    text_w       = boost::nowide::widen(m_text_configuration.text.c_str());
++        const FontProp &fp           = m_text_configuration.style.prop;
++        auto            was_canceled = [&c = cancel]() { return c->load(); };
++        auto            ft_fn        = []() { return Slic3r::GUI::BackupFonts::backup_fonts; };
++        bool            backup       = wxGetApp().app_config->get_bool("support_backup_fonts");
++        if (backup) Slic3r::Emboss::text2vshapes(shape, m_font_file, text_w, fp, shape.scale, was_canceled, ft_fn);
++        else Slic3r::Emboss::text2vshapes(shape, m_font_file, text_w, fp, shape.scale, was_canceled);
++        if (shape.shapes_with_ids.size() == 1 && shape.shapes_with_ids[0].expoly.empty()) {
++            if (backup) Slic3r::Emboss::text2vshapes(shape, m_font_file, L"?", fp, shape.scale, was_canceled, ft_fn);
++            else Slic3r::Emboss::text2vshapes(shape, m_font_file, L"?", fp, shape.scale, was_canceled);
++        }
++        return shape;
++    }
++    void write(ModelVolume &volume) const override
++    {
++        volume.set_text_configuration(m_text_configuration);
++        if (m_text_configuration.style.prop.per_glyph && volume.is_the_only_one_part()) volume.get_text_configuration().style.prop.per_glyph = false;
++    }
++    TextConfiguration get_text_configuration() override { return m_text_configuration; }
++
++private:
++    Slic3r::Emboss::FontFileWithCache m_font_file;
++    TextConfiguration         m_text_configuration;
++};
++
++struct TextParams
++{
++    std::string text;
++    std::string font;      // face name; empty = the tool's default style
++    float       size_mm  = 10.f;
++    float       depth_mm = 2.f;
++    float       embedded_mm = 0.f;
++    float       rotate_deg  = 0.f;
++    float       char_gap    = 0.f;
++    int         surface_type = TextInfo::TextType::SURFACE;
++    ModelVolumeType type     = ModelVolumeType::MODEL_PART;
++};
++
++ModelVolumeType text_type(const std::string &t)
++{
++    if (t == "emboss" || t == "part" || t == "raised") return ModelVolumeType::MODEL_PART;
++    if (t == "engrave" || t == "negative" || t == "negative_part") return ModelVolumeType::NEGATIVE_VOLUME;
++    if (t == "modifier") return ModelVolumeType::PARAMETER_MODIFIER;
++    throw AgentError("invalid_param", "type is emboss, engrave, part or modifier", "type");
++}
++
++const char *text_type_name(ModelVolumeType t)
++{
++    switch (t) {
++    case ModelVolumeType::NEGATIVE_VOLUME: return "engrave";
++    case ModelVolumeType::PARAMETER_MODIFIER: return "modifier";
++    default: return "emboss";
++    }
++}
++
++// The style (font, size, depth) of GLGizmoText's style manager for these params; throws for an unknown font.
++EmbossStyle text_style(const TextParams &tp, wxFont &wx_font_out)
++{
++    EmbossStyles styles = GLGizmoText::create_default_styles();
++    if (styles.empty()) throw AgentError("failed", "no usable font on this system");
++    EmbossStyle style = styles.front();
++    if (!tp.font.empty()) {
++        wxString face = wxString::FromUTF8(tp.font.c_str());
++        if (!wxFontEnumerator::IsValidFacename(face)) {
++            wxArrayString names = wxFontEnumerator::GetFacenames();
++            std::string   sug;
++            int           n = 0;
++            std::string   lf = agent_lower(tp.font);
++            for (const wxString &nm : names) {
++                std::string s = nm.utf8_string();
++                if (agent_lower(s).find(lf.substr(0, std::min<size_t>(lf.size(), 4))) != std::string::npos && n < 12) sug += (n++ ? ", " : "") + s;
++            }
++            throw AgentError("not_found", "no font named " + tp.font, "font", sug.empty() ? "Use a font family name installed on this Mac, e.g. Helvetica, Arial, Futura, Menlo." : "Similar: " + sug);
++        }
++        wxFont f(wxFontInfo().FaceName(face));
++        if (!f.IsOk() || WxFontUtils::create_font_file(f) == nullptr) throw AgentError("invalid_param", "the font " + tp.font + " can't be used for text (not a TrueType/OpenType font?)", "font");
++        EmbossStyle s2 = WxFontUtils::create_emboss_style(f, style.name);
++        style.path     = s2.path;
++        style.type     = s2.type;
++        style.prop.face_name = s2.prop.face_name;
++    }
++    style.prop.size_in_mm = tp.size_mm;
++    style.prop.char_gap   = int(std::round(tp.char_gap));
++    wx_font_out = WxFontUtils::load_wxFont(style.path);
++    if (!wx_font_out.IsOk()) throw AgentError("failed", "couldn't load the font", "font");
++    return style;
++}
++
++// GLGizmoText::create_emboss_data_base + get_text_info for these params.
++std::unique_ptr<Emboss::DataBase> text_data_base(const TextParams &tp, TextInfo &info_out)
++{
++    wxFont      wx_font;
++    EmbossStyle style = text_style(tp, wx_font);
++    std::unique_ptr<Slic3r::Emboss::FontFile> ff = WxFontUtils::create_font_file(wx_font);
++    if (!ff) throw AgentError("failed", "couldn't read the font file", "font");
++    Slic3r::Emboss::FontFileWithCache font(std::move(ff));
++    std::string volume_name = tp.text;
++    std::replace(volume_name.begin(), volume_name.end(), '\n', ' ');
++    auto              cancel = std::make_shared<std::atomic<bool>>(false);
++    Emboss::DataBase  base(volume_name, cancel);
++    base.is_outside   = tp.type == ModelVolumeType::MODEL_PART;
++    // the style manager's projection: depth and embedded depth from the tool, no surface cut, no distance
++    EmbossProjection projection;
++    projection.depth         = tp.depth_mm;
++    projection.embeded_depth = tp.embedded_mm;
++    TextConfiguration tc{style, tp.text};
++    auto td = std::make_unique<AgentTextData>(std::move(base), font, std::move(tc), projection);
++
++    TextInfo ti;
++    ti.m_font_name     = wx_font.GetFaceName().utf8_string();
++    ti.m_font_version  = CUR_FONT_VERSION;
++    ti.m_font_size     = tp.size_mm;
++    ti.m_curr_font_idx = -1;
++    ti.m_bold          = style.prop.boldness.value_or(0.f) > 0;
++    ti.m_italic        = style.prop.skew.value_or(0.f) > 0;
++    ti.m_thickness     = tp.depth_mm;
++    ti.m_embeded_depth = tp.embedded_mm;
++    ti.m_text          = tp.text;
++    ti.m_rotate_angle  = tp.rotate_deg;
++    ti.m_text_gap      = tp.char_gap;
++    ti.m_surface_type  = tp.surface_type;
++    ti.text_configuration = td->get_text_configuration();
++    info_out = ti;
++    return td;
++}
++
++// GLGizmoText::generate_text_tran_in_world
++Geometry::Transformation text_tran_in_world(const Vec3d &normal_world, const Vec3d &pos_world, float rotate_degree, int surface_type)
++{
++    Vec3d n     = normal_world.normalized();
++    Vec3d up    = Slic3r::Emboss::suggest_up(n, UP_LIMIT);
++    Vec3d z_dir = n, y_dir = up, x_dir = y_dir.cross(z_dir);
++    if (surface_type == TextInfo::TextType::SURFACE_HORIZONAL && n != Vec3d::UnitZ()) {
++        y_dir = Vec3d::UnitZ();
++        x_dir = y_dir.cross(z_dir);
++        z_dir = x_dir.cross(y_dir);
++    }
++    auto                     t = Geometry::generate_transform(x_dir, y_dir, z_dir, pos_world);
++    Geometry::Transformation rot;
++    rot.set_rotation(Vec3d(0, 0, Geometry::deg2rad(rotate_degree)));
++    Geometry::Transformation out;
++    out.set_matrix(t.get_matrix() * rot.get_matrix());
++    return out;
++}
++
++// Queue a GenerateTextJob (the gizmo's generate_text_volume) for a new (volume_idx -1) or existing text volume.
++void queue_text_job(ModelObject *mo, int volume_idx, const Vec3d &pos_world, const Vec3d &normal_world, const TextParams &tp,
++                    std::unique_ptr<Emboss::DataBase> base, TextInfo info, const std::optional<Transform3d> &existing_tran_in_object)
++{
++    const ModelInstance *mi = mo->instances[0];
++    Emboss::GenerateTextJob::InputInfo in;
++    in.m_model_object_in_world_tran = mi->get_transformation();
++    Geometry::Transformation tw;
++    if (existing_tran_in_object) tw.set_matrix(mi->get_matrix() * *existing_tran_in_object);
++    else tw = text_tran_in_world(normal_world, pos_world, tp.rotate_deg, tp.surface_type);
++    in.m_text_tran_in_world      = tw;
++    in.m_cut_plane_dir_in_world  = tw.get_matrix().linear().col(1);
++    in.m_text_normal_in_world    = tw.get_matrix().linear().col(2).normalized().cast<float>();
++    in.m_text_position_in_world  = tw.get_offset();
++    Geometry::Transformation tobj(existing_tran_in_object ? *existing_tran_in_object : Transform3d(mi->get_matrix().inverse() * tw.get_matrix()));
++    in.m_text_tran_in_object        = tobj;
++    in.m_final_text_tran_in_object  = tobj;
++    in.text_surface_type            = TextInfo::TextType(tp.surface_type);
++    in.is_outside                   = base->is_outside;
++    in.shape_scale                  = base->shape.scale;
++    in.m_data_update                = Emboss::DataUpdate{std::move(base), volume_idx < 0 ? ObjectID(size_t(-1)) : mo->volumes[volume_idx]->id(), false};
++    in.m_volume_idx                 = volume_idx;
++    in.first_generate               = volume_idx < 0;
++    in.m_text_gap                   = tp.char_gap;
++    in.m_embeded_depth              = tp.embedded_mm;
++    in.m_thickness                  = tp.depth_mm;
++    in.use_surface                  = tp.surface_type == TextInfo::TextType::SURFACE_CHAR;
++    in.text_info                    = info;
++    in.mo                           = mo;
++    auto &worker = wxGetApp().plater()->get_ui_job_worker();
++    queue_job(worker, std::make_unique<Emboss::GenerateTextJob>(std::move(in)));
++}
++
++bool wait_ui_jobs(double timeout_s)
++{
++    return agent_wait_until([]() { return wxGetApp().plater()->get_ui_job_worker().is_idle(); }, timeout_s, 100);
++}
++
++void parse_text_params(const AgentArgs &a, TextParams &tp, bool for_edit)
++{
++    if (a.has("text")) tp.text = a.str("text");
++    if (!for_edit && tp.text.empty()) throw AgentError("invalid_param", "`text` is required", "text");
++    if (a.has("font")) tp.font = a.str("font");
++    if (a.has("size_mm")) tp.size_mm = float(a.num("size_mm"));
++    if (a.has("depth_mm")) tp.depth_mm = float(a.num("depth_mm"));
++    if (a.has("rotation_deg")) tp.rotate_deg = float(a.num("rotation_deg"));
++    if (a.has("char_gap_mm")) tp.char_gap = float(a.num("char_gap_mm"));
++    if (a.has("embedded_mm")) tp.embedded_mm = float(a.num("embedded_mm"));
++    if (a.has("type")) tp.type = text_type(agent_lower(a.str("type")));
++    if (a.has("follow_surface")) {
++        const json &fs = a.get("follow_surface");
++        std::string s  = fs.is_boolean() ? (fs.get<bool>() ? "curve" : "flat") : agent_lower(fs.get<std::string>());
++        if (s == "curve" || s == "true") tp.surface_type = TextInfo::TextType::SURFACE;
++        else if (s == "flat" || s == "false") tp.surface_type = TextInfo::TextType::HORIZONAL;
++        else if (s == "horizontal") tp.surface_type = TextInfo::TextType::SURFACE_HORIZONAL;
++        else if (s == "per_char") tp.surface_type = TextInfo::TextType::SURFACE_CHAR;
++        else throw AgentError("invalid_param", "follow_surface is true/false or curve/flat/horizontal/per_char", "follow_surface");
++    }
++    if (tp.size_mm <= 0 || tp.size_mm > 1000) throw AgentError("invalid_param", "size_mm must be in (0, 1000]", "size_mm");
++    if (tp.depth_mm <= 0 || tp.depth_mm > 200) throw AgentError("invalid_param", "depth_mm must be in (0, 200]", "depth_mm");
++}
++
++json text_volume_json(size_t id, int part)
++{
++    ModelObject *mo = agent_plater().model().objects.at(id);
++    ModelVolume *mv = mo->volumes.at(part);
++    const TextInfo &ti = mv->get_text_info();
++    BoundingBoxf3   bb = mv->mesh().transformed_bounding_box(mo->instances[0]->get_matrix() * mv->get_matrix());
++    Vec3d o = object_plate_origin(id);
++    return {{"id", id}, {"part", part}, {"text", ti.m_text}, {"font", ti.m_font_name}, {"size_mm", rnd(ti.m_font_size, 2)}, {"depth_mm", rnd(ti.m_thickness, 2)},
++            {"type", text_type_name(mv->type())}, {"bbox_min", jv3(bb.min - o, 2)}, {"bbox_max", jv3(bb.max - o, 2)}, {"text_size_mm", jv3(bb.size(), 2)}};
++}
++
++AgentReply do_object_add_text(const AgentArgs &a)
++{
++    TextParams tp;
++    parse_text_params(a, tp, false);
++    const bool on_object = a.has("id");
++    size_t     id = 0, before_objects = 0;
++    std::vector<const ModelVolume *> before_vols;
++    std::string where;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        model_require_idle(p);
++        if (!p.get_ui_job_worker().is_idle()) throw AgentError("busy", "a job is running", "", "Try again in a moment.");
++        close_gizmos(p);
++        before_objects = p.model().objects.size();
++        if (!on_object) {
++            // GLGizmoText::on_shortcut_key with nothing selected: CreateObjectTextJob (a text object at the plate centre)
++            agent_select_none();
++            if (tp.type != ModelVolumeType::MODEL_PART) throw AgentError("invalid_param", "a text object can only be type emboss/part", "type", "Give id to engrave into an object.");
++            TextInfo info;
++            tp.surface_type = TextInfo::TextType::HORIZONAL;
++            auto base = text_data_base(tp, info);
++            Emboss::CreateTextInput in;
++            in.base      = std::move(base);
++            in.text_info = info;
++            queue_job(p.get_ui_job_worker(), std::make_unique<Emboss::CreateObjectTextJob>(std::move(in)));
++            where = "new object";
++            return;
++        }
++        id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++        select_single_instance(id);
++        for (const ModelVolume *v : mo->volumes) before_vols.push_back(v);
++        // Where: a face of the object (raycast toward its centre, like the gizmo's click), or position (+ normal)
++        TriangleMesh wm = object_world_mesh(mo);
++        Vec3d origin = object_plate_origin(id), hit, nrm;
++        if (a.has("position")) {
++            Vec3d pos = parse_v3(a.get("position"), "position") + origin;
++            Vec3d dir;
++            if (a.has("normal")) dir = parse_v3(a.get("normal"), "normal");
++            else {
++                // outward from the bounding-box centre
++                dir = pos - wm.bounding_box().center();
++            }
++            if (dir.norm() < 1e-9) throw AgentError("invalid_param", "give a normal for this position", "normal");
++            AABBMesh am(wm.its);
++            int      fi;
++            Vec3d    c;
++            am.squared_distance(pos, fi, c);
++            if (fi < 0) throw AgentError("not_found", "no surface near position", "position");
++            // the surface point nearest the position, with its face normal turned outward
++            const auto &t = wm.its.indices[fi];
++            Vec3d n = (wm.its.vertices[t[1]] - wm.its.vertices[t[0]]).cast<double>().cross((wm.its.vertices[t[2]] - wm.its.vertices[t[0]]).cast<double>()).normalized();
++            if (n.dot(dir) < 0) n = -n;
++            hit = c;
++            if (a.has("normal")) nrm = dir.normalized();
++            else nrm = n;
++            where = "position";
++        } else {
++            std::string face = agent_lower(a.str_or("face", "front"));
++            if (!surface_point_from_side(wm, face_dir(face, "face"), hit, nrm)) throw AgentError("not_found", "nothing of the object is seen from the " + face, "face");
++            where = face;
++        }
++        TextInfo info;
++        auto base = text_data_base(tp, info);
++        queue_text_job(mo, -1, hit, nrm, tp, std::move(base), info, std::nullopt);
++    });
++    if (!wait_ui_jobs(120)) throw AgentError("timeout", "the text job didn't finish in 120 s");
++
++    json r;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        if (!on_object) {
++            if (p.model().objects.size() <= before_objects) throw AgentError("failed", "the text object was not created", "text", "Does the font have these characters?");
++            size_t nid = p.model().objects.size() - 1;
++            ModelObject *mo = p.model().objects[nid];
++            close_gizmos(p);
++            if (a.has("position")) {
++                Vec3d pos = parse_v3(a.get("position"), "position");
++                Vec3d o   = object_plate_origin(nid);
++                BoundingBoxf3 bb = mo->instance_bounding_box(0);
++                Vec3d off = mo->instances[0]->get_offset();
++                off.x() += pos.x() + o.x() - bb.center().x();
++                off.y() += pos.y() + o.y() - bb.center().y();
++                Plater::TakeSnapshot snap(&p, "Move text object");
++                mo->instances[0]->set_offset(off);
++                mo->invalidate_bounding_box();
++                p.changed_object(int(nid));
++            }
++            int part = 0;
++            for (size_t i = 0; i < mo->volumes.size(); ++i) if (mo->volumes[i]->is_text()) part = int(i);
++            r = text_volume_json(nid, part);
++            r["object"] = agent_object_json(nid);
++            r["placed"] = where;
++            return;
++        }
++        ModelObject *mo = p.model().objects.at(id);
++        ModelVolume *nv = nullptr;
++        for (ModelVolume *v : mo->volumes)
++            if (std::find(before_vols.begin(), before_vols.end(), v) == before_vols.end() && v->is_text()) nv = v;
++        if (!nv) throw AgentError("failed", "the text was not created", "text", "Check the face/position and that the font has these characters.");
++        if (tp.type != ModelVolumeType::MODEL_PART) {
++            // the gizmo's type combo: "Change Text Type" (the mesh was already generated for this type)
++            Plater::TakeSnapshot snap(&p, "Change Text Type");
++            nv->set_type(tp.type);
++            wxGetApp().obj_list()->reorder_volumes_and_get_selection(int(id));
++            wxGetApp().obj_list()->changed_object(int(id));
++            p.update();
++        }
++        close_gizmos(p);
++        int part = int(std::find(mo->volumes.begin(), mo->volumes.end(), nv) - mo->volumes.begin());
++        r = text_volume_json(id, part);
++        r["placed"] = where;
++        r["object"] = agent_object_json(id);
++    });
++    return r;
++}
++
++AgentReply do_object_edit_text(const AgentArgs &a)
++{
++    size_t id = 0;
++    int    part = -1;
++    TextParams tp;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        id        = agent_object_index(a);
++        model_require_idle(p);
++        if (!p.get_ui_job_worker().is_idle()) throw AgentError("busy", "a job is running", "", "Try again in a moment.");
++        ModelObject *mo = p.model().objects[id];
++        if (a.has("part")) {
++            part = a.int_or("part", -1);
++            if (part < 0 || part >= int(mo->volumes.size()) || !mo->volumes[part]->is_text())
++                throw AgentError("invalid_param", "part " + std::to_string(part) + " is not a text", "part", "Text parts have a text field in project_objects parts? Use object_add_text's returned part.");
++        } else {
++            for (size_t i = 0; i < mo->volumes.size(); ++i)
++                if (mo->volumes[i]->is_text()) {
++                    if (part >= 0) throw AgentError("invalid_param", "the object has several texts: give part", "part");
++                    part = int(i);
++                }
++            if (part < 0) throw AgentError("not_found", "the object has no text", "id", "Add one with object_add_text.");
++        }
++        ModelVolume    *mv = mo->volumes[part];
++        const TextInfo &ti = mv->get_text_info();
++        // start from the volume's TextInfo, as GLGizmoText::load_from_text_info
++        tp.text         = ti.m_text;
++        tp.font         = ti.m_font_name;
++        tp.size_mm      = ti.m_font_size;
++        tp.depth_mm     = ti.m_thickness;
++        tp.embedded_mm  = ti.m_embeded_depth;
++        tp.rotate_deg   = ti.m_rotate_angle;
++        tp.char_gap     = ti.m_text_gap;
++        tp.surface_type = ti.m_surface_type;
++        tp.type         = mv->type();
++        parse_text_params(a, tp, true);
++        if (tp.text.empty()) throw AgentError("invalid_param", "`text` can't be empty", "text", "Remove the text with object_remove_part.");
++        close_gizmos(p);
++        select_single_instance(id);
++        if (tp.type != mv->type()) {
++            Plater::TakeSnapshot snap(&p, "Change Text Type");
++            mv->set_type(tp.type);
++        }
++        TextInfo info;
++        auto base = text_data_base(tp, info);
++        info.m_rr = ti.m_rr;
++        Transform3d tran = mv->get_matrix();
++        if (a.has("rotation_deg")) {
++            // re-orient around the text's normal (gizmo's rotation slider)
++            Geometry::Transformation cur(mo->instances[0]->get_matrix() * tran);
++            Vec3d nrm = cur.get_matrix().linear().col(2).normalized();
++            Geometry::Transformation tw = text_tran_in_world(nrm, cur.get_offset(), tp.rotate_deg, tp.surface_type);
++            tran = mo->instances[0]->get_matrix().inverse() * tw.get_matrix();
++        }
++        queue_text_job(mo, part, Vec3d::Zero(), Vec3d::UnitZ(), tp, std::move(base), info, tran);
++    });
++    if (!wait_ui_jobs(120)) throw AgentError("timeout", "the text job didn't finish in 120 s");
++    json r;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        ModelObject *mo = p.model().objects.at(id);
++        if (mo->volumes.size() > 1) {
++            wxGetApp().obj_list()->reorder_volumes_and_get_selection(int(id));
++        }
++        wxGetApp().obj_list()->changed_object(int(id));
++        // the edited volume: the text with this text (recreate_model_volume keeps its index)
++        int found = -1;
++        for (size_t i = 0; i < mo->volumes.size(); ++i)
++            if (mo->volumes[i]->is_text() && mo->volumes[i]->get_text_info().m_text == tp.text) found = int(i);
++        if (found < 0) throw AgentError("failed", "the text was not updated");
++        r = text_volume_json(id, found);
++        r["object"] = agent_object_json(id);
++    });
++    return r;
++}
++
++// ---------------------------------------------------------------- SVG import (Plater::load_svg -> GLGizmoSVG::create_volume)
++
++AgentReply do_project_import_svg(const AgentArgs &a)
++{
++    std::string path = a.str_or("path", "");
++    if (path.empty()) throw AgentError("invalid_param", "`path` (an .svg file) is required", "path");
++    if (!path.empty() && path[0] == '~') {
++        const char *home = getenv("HOME");
++        if (home) path = std::string(home) + path.substr(1);
++    }
++    if (!fs::exists(path)) throw AgentError("not_found", "no file at " + path, "path");
++    if (agent_lower(fs::path(path).extension().string()) != ".svg") throw AgentError("invalid_param", "not an .svg file", "path");
++    double depth = a.num_or("depth_mm", 0), size = a.num_or("size_mm", 0);
++    if (a.has("depth_mm") && (depth <= 0 || depth > 200)) throw AgentError("invalid_param", "depth_mm must be in (0, 200]", "depth_mm");
++    if (a.has("size_mm") && size <= 0) throw AgentError("invalid_param", "size_mm must be > 0", "size_mm");
++
++    size_t before = 0;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        model_require_idle(p);
++        if (!p.get_ui_job_worker().is_idle()) throw AgentError("busy", "a job is running", "", "Try again in a moment.");
++        close_gizmos(p);
++        if (!p.is_view3D_shown()) wxGetApp().mainframe->select_tab(size_t(MainFrame::tp3DEditor));
++        agent_select_none(); // nothing selected: the SVG becomes a new object
++        before = p.model().objects.size();
++        wxArrayString arr;
++        arr.Add(from_u8(path));
++        p.load_svg(arr, true);
++    });
++    if (!wait_ui_jobs(120)) throw AgentError("timeout", "the SVG import didn't finish in 120 s");
++    size_t nid = 0;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        if (p.model().objects.size() <= before) throw AgentError("failed", "the SVG produced no object", "path", "It needs filled shapes or strokes.");
++        nid = p.model().objects.size() - 1;
++        if (depth > 0) {
++            // GLGizmoSVG::process_job after the depth input: regenerate with the new projection depth
++            ModelObject *mo = p.model().objects[nid];
++            select_single_instance(nid);
++            for (ModelVolume *mv : mo->volumes) {
++                if (!mv->emboss_shape.has_value()) continue;
++                EmbossShape shape = *mv->emboss_shape;
++                shape.projection.depth = depth;
++                auto cancel = std::make_shared<std::atomic<bool>>(false);
++                auto base   = std::make_unique<Emboss::DataBase>(mv->name, cancel, std::move(shape));
++                base->is_outside = mv->type() == ModelVolumeType::MODEL_PART;
++                Emboss::DataUpdate data{std::move(base), mv->id(), true};
++                RaycastManager raycaster;
++                Emboss::start_update_volume(std::move(data), *mv, p.canvas3D()->get_selection(), raycaster);
++            }
++        }
++    });
++    if (depth > 0 && !wait_ui_jobs(120)) throw AgentError("timeout", "the SVG depth update didn't finish in 120 s");
++    json r;
++    agent_gui([&]() {
++        Plater &p = agent_plater();
++        close_gizmos(p);
++        ModelObject *mo = p.model().objects.at(nid);
++        if (size > 0) {
++            // GLGizmoSVG::draw_size with the ratio kept: scale width and height, not the depth. The
++            // object lies flat (embossed along z), and may have one part per SVG shape: scale it as a whole.
++            BoundingBoxf3 bb  = mo->instance_bounding_box(0);
++            double        cur = std::max(bb.size().x(), bb.size().y());
++            if (cur > 0) {
++                Plater::TakeSnapshot snap(&p, "Set SVG size");
++                double k = size / cur;
++                Vec3d  s = mo->instances[0]->get_scaling_factor();
++                mo->instances[0]->set_scaling_factor(Vec3d(s.x() * k, s.y() * k, s.z()));
++                mo->invalidate_bounding_box();
++                mo->ensure_on_bed();
++                p.changed_object(int(nid));
++            }
++        }
++        if (a.has("position")) {
++            Vec3d pos = parse_v3(a.get("position"), "position");
++            Vec3d o   = object_plate_origin(nid);
++            BoundingBoxf3 bb = mo->instance_bounding_box(0);
++            Vec3d off = mo->instances[0]->get_offset();
++            off.x() += pos.x() + o.x() - bb.center().x();
++            off.y() += pos.y() + o.y() - bb.center().y();
++            Plater::TakeSnapshot snap(&p, "Move SVG object");
++            mo->instances[0]->set_offset(off);
++            mo->invalidate_bounding_box();
++            p.changed_object(int(nid));
++        }
++        bool editable = false;
++        for (ModelVolume *v : mo->volumes) editable |= v->emboss_shape.has_value();
++        if (depth > 0 && !editable) {
++            // "Import single SVG and split" (Preferences) makes one plain part per shape, without SVG
++            // data, so the SVG tool can't change their depth: scale the height instead, as a user would.
++            BoundingBoxf3 bb = mo->instance_bounding_box(0);
++            if (bb.size().z() > 0) {
++                Plater::TakeSnapshot snap(&p, "Set SVG depth");
++                Vec3d s = mo->instances[0]->get_scaling_factor();
++                mo->instances[0]->set_scaling_factor(Vec3d(s.x(), s.y(), s.z() * depth / bb.size().z()));
++                mo->invalidate_bounding_box();
++                mo->ensure_on_bed();
++                p.changed_object(int(nid));
++            }
++        }
++        r = {{"object", agent_object_json(nid)}, {"depth_mm", rnd(mo->instance_bounding_box(0).size().z(), 3)}, {"svg_editable", editable}};
++        if (!editable) r["note"] = "the SVG's shapes were imported as separate plain parts (Preferences: import single SVG and split), so the SVG tool can't edit them";
++    });
++    return r;
++}
++
++// ---------------------------------------------------------------- assemble (object list "Assemble")
++
++AgentReply do_object_assemble(const AgentArgs &a)
++{
++    Plater &p = agent_plater();
++    model_require_idle(p);
++    std::vector<size_t> ids = agent_object_ids(a, "ids");
++    std::sort(ids.begin(), ids.end());
++    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
++    if (ids.size() < 2) throw AgentError("invalid_param", "give at least two object ids", "ids");
++    close_gizmos(p);
++    size_t before = p.model().objects.size();
++    std::vector<size_t> res = wxGetApp().obj_list()->merge_objects(ids);
++    if (p.model().objects.size() != before - ids.size() + 1 || res.size() != 1) throw AgentError("failed", "the objects were not assembled");
++    return json{{"object", agent_object_json(res[0])}, {"objects", p.model().objects.size()}};
++}
++
++} // namespace
++
+ void register_agent_tools_model(AgentServer &s)
+ {
+-    (void) s;
++    agent_add_tool(s, "object_cut", [](const AgentArgs &a) -> AgentReply { return do_object_cut(a); });
++    agent_add_tool(s, "object_boolean", [](const AgentArgs &a) -> AgentReply { return do_object_boolean(a); }, AgentThread::Worker);
++    agent_add_tool(s, "object_simplify", [](const AgentArgs &a) -> AgentReply { return do_object_simplify(a); }, AgentThread::Worker);
++    agent_add_tool(s, "object_measure", [](const AgentArgs &a) -> AgentReply { return do_object_measure(a); });
++    agent_add_tool(s, "object_brim_ears", [](const AgentArgs &a) -> AgentReply { return do_object_brim_ears(a); });
++    agent_add_tool(s, "object_brim_ears_clear", [](const AgentArgs &a) -> AgentReply {
++        Plater &p  = agent_plater();
++        size_t  id = agent_object_index(a);
++        ModelObject *mo = p.model().objects[id];
++        size_t n = mo->brim_points.size();
++        if (n > 0) {
++            // GLGizmoBrimEars: select all + delete_selected_points ("Delete brim ear")
++            Plater::TakeSnapshot snapshot(&p, "Delete brim ear");
++            mo->brim_points.clear();
++            brim_points_changed(p, mo, id);
++        }
++        return json{{"id", id}, {"removed", n}, {"count", 0}};
++    });
++    agent_add_tool(s, "object_add_text", [](const AgentArgs &a) -> AgentReply { return do_object_add_text(a); }, AgentThread::Worker);
++    agent_add_tool(s, "object_edit_text", [](const AgentArgs &a) -> AgentReply { return do_object_edit_text(a); }, AgentThread::Worker);
++    agent_add_tool(s, "project_import_svg", [](const AgentArgs &a) -> AgentReply { return do_project_import_svg(a); }, AgentThread::Worker);
++    agent_add_tool(s, "object_assemble", [](const AgentArgs &a) -> AgentReply { return do_object_assemble(a); });
+ }
+ 
+ }} // namespace Slic3r::GUI
+-- 
+2.54.0 (Apple Git-157)
+

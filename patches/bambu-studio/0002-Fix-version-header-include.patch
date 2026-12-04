@@ -1,0 +1,39 @@
+From ddd58d01917223c84fc7a95dc5f240833e58f2c2 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 04:06:33 +0300
+Subject: [PATCH 02/11] Fix version header include
+
+---
+ src/slic3r/GUI/AgentServer.cpp   | 2 +-
+ src/slic3r/GUI/AgentToolsApp.cpp | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/slic3r/GUI/AgentServer.cpp b/src/slic3r/GUI/AgentServer.cpp
+index 14bff3d..6b17ad4 100644
+--- a/src/slic3r/GUI/AgentServer.cpp
++++ b/src/slic3r/GUI/AgentServer.cpp
+@@ -12,7 +12,7 @@
+ #include <wx/app.h>
+ #include <wx/thread.h>
+ 
+-#include "libslic3r/libslic3r_version.h"
++#include "libslic3r_version.h"
+ 
+ namespace Slic3r { namespace GUI {
+ 
+diff --git a/src/slic3r/GUI/AgentToolsApp.cpp b/src/slic3r/GUI/AgentToolsApp.cpp
+index 6a9383f..aa173e0 100644
+--- a/src/slic3r/GUI/AgentToolsApp.cpp
++++ b/src/slic3r/GUI/AgentToolsApp.cpp
+@@ -6,7 +6,7 @@
+ #include "Plater.hpp"
+ #include "Notebook.hpp"
+ #include "slic3r/Utils/NetworkAgent.hpp"
+-#include "libslic3r/libslic3r_version.h"
++#include "libslic3r_version.h"
+ 
+ namespace Slic3r { namespace GUI {
+ 
+-- 
+2.54.0 (Apple Git-157)
+

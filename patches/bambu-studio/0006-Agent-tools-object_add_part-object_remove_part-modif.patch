@@ -1,0 +1,175 @@
+From ff88976ebcc48e2f22e7efde8a6a0832d546c89b Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Fri, 4 Dec 2026 12:17:30 +0300
+Subject: [PATCH 06/11] Agent tools: object_add_part / object_remove_part
+ (modifier, negative part, support blocker/enforcer); per-part settings
+
+---
+ src/slic3r/GUI/AgentToolsPrepare.cpp | 103 +++++++++++++++++++++++++++
+ src/slic3r/GUI/AgentToolsPresets.cpp |  23 ++++--
+ 2 files changed, 120 insertions(+), 6 deletions(-)
+
+diff --git a/src/slic3r/GUI/AgentToolsPrepare.cpp b/src/slic3r/GUI/AgentToolsPrepare.cpp
+index f351f26..cd2373d 100644
+--- a/src/slic3r/GUI/AgentToolsPrepare.cpp
++++ b/src/slic3r/GUI/AgentToolsPrepare.cpp
+@@ -867,6 +867,109 @@ void register_agent_tools_prepare(AgentServer &s)
+         return agent_object_json(id);
+     });
+ 
++    // ---------------- parts inside an object: modifier / negative part / support blocker+enforcer
++    // Same path as the object list's right-click "Add Modifier / Add Negative Part / Add Support
++    // Blocker / Add Support Enforcer > Cube|Cylinder|Sphere|...": select the object, then
++    // ObjectList::load_generic_subobject(shape, type). The "switch to per-object mode" tip it pops
++    // is answered by the agent modal scope.
++    agent_add_tool(s, "object_add_part", [](const AgentArgs &a) -> AgentReply {
++        Plater &p  = agent_plater();
++        size_t  id = agent_object_index(a);
++        require_prepare_idle(p);
++        ModelObject *mo = p.model().objects[id];
++        if (mo->instances.empty()) throw AgentError("invalid_state", "the object has no instance");
++
++        std::string kind = agent_lower(a.str_or("kind", "modifier"));
++        ModelVolumeType type;
++        if (kind == "modifier") type = ModelVolumeType::PARAMETER_MODIFIER;
++        else if (kind == "negative_part" || kind == "negative") type = ModelVolumeType::NEGATIVE_VOLUME;
++        else if (kind == "support_blocker" || kind == "blocker") type = ModelVolumeType::SUPPORT_BLOCKER;
++        else if (kind == "support_enforcer" || kind == "enforcer") type = ModelVolumeType::SUPPORT_ENFORCER;
++        else if (kind == "part") type = ModelVolumeType::MODEL_PART;
++        else throw AgentError("invalid_param", "unknown kind " + kind, "kind", "Kinds: modifier, negative_part, support_blocker, support_enforcer, part.");
++
++        std::string shape = agent_lower(a.str_or("shape", "cube"));
++        static const std::vector<std::pair<std::string, std::string>> shapes = {
++            {"cube", "Cube"}, {"box", "Cube"}, {"cylinder", "Cylinder"}, {"sphere", "Sphere"},
++            {"slab", "Slab"}, {"cone", "Cone"}, {"hexagonal_prism", "Hexagonal Prism"}};
++        std::string shape_name;
++        for (auto &kv : shapes) if (kv.first == shape) shape_name = kv.second;
++        if (shape_name.empty())
++            throw AgentError("invalid_param", "unknown shape " + shape, "shape", "Shapes: cube, cylinder, sphere, slab, cone, hexagonal_prism.");
++
++        // Select exactly this object (instance 0), as the right-click menu does.
++        agent_select_objects({id});
++        Selection &sel = p.canvas3D()->get_selection();
++        if (!sel.is_single_full_instance()) {
++            sel.clear();
++            sel.add_instance((unsigned int) id, 0, true);
++            wxGetApp().obj_list()->update_selections();
++        }
++
++        std::vector<const ModelVolume *> before(mo->volumes.begin(), mo->volumes.end());
++        wxGetApp().obj_list()->load_generic_subobject(shape_name, type);
++        ModelVolume *added = nullptr;
++        for (ModelVolume *v : mo->volumes)
++            if (std::find(before.begin(), before.end(), v) == before.end()) added = v;
++        if (!added) throw AgentError("failed", "the part was not added");
++
++        // Optional size (mm, uniform from a number or per axis) and offset (mm, object frame).
++        bool changed = false;
++        if (a.has("size_mm")) {
++            Vec3d cur = added->mesh().bounding_box().size();
++            Vec3d f   = added->get_scaling_factor();
++            const json &sz = a.get("size_mm");
++            if (sz.is_number()) {
++                double m = std::max({cur.x(), cur.y(), cur.z()});
++                if (m > 0) f = f * (sz.get<double>() / (m * f.maxCoeff()));
++            } else if (sz.is_object()) {
++                for (int i = 0; i < 3; ++i) {
++                    const char *k = i == 0 ? "x" : (i == 1 ? "y" : "z");
++                    if (sz.contains(k) && cur[i] > 0) f[i] = sz[k].get<double>() / cur[i];
++                }
++            } else throw AgentError("invalid_param", "`size_mm` is a number or {x,y,z}", "size_mm");
++            added->set_scaling_factor(f);
++            changed = true;
++        }
++        if (a.has("offset_mm")) {
++            const json &o = a.get("offset_mm");
++            Vec3d off = added->get_offset();
++            if (o.contains("x")) off.x() += o["x"].get<double>();
++            if (o.contains("y")) off.y() += o["y"].get<double>();
++            if (o.contains("z")) off.z() += o["z"].get<double>();
++            added->set_offset(off);
++            changed = true;
++        }
++        if (changed) {
++            mo->invalidate_bounding_box();
++            wxGetApp().obj_list()->changed_object(int(id));
++            p.canvas3D()->reload_scene(true);
++        }
++        int part_index = int(std::find(mo->volumes.begin(), mo->volumes.end(), added) - mo->volumes.begin());
++        return json{{"id", id}, {"part", part_index}, {"kind", kind}, {"shape", shape}, {"object", agent_object_json(id)}};
++    });
++
++    agent_add_tool(s, "object_remove_part", [](const AgentArgs &a) -> AgentReply {
++        Plater &p  = agent_plater();
++        size_t  id = agent_object_index(a);
++        require_prepare_idle(p);
++        ModelObject *mo = p.model().objects[id];
++        int part = a.int_or("part", -1);
++        if (part < 0 || part >= int(mo->volumes.size()))
++            throw AgentError("invalid_param", "no part " + std::to_string(part) + " (the object has " + std::to_string(mo->volumes.size()) + ")", "part",
++                             "Part indices are listed under parts in project_objects.");
++        if (mo->volumes[part]->is_model_part()) {
++            int model_parts = 0;
++            for (ModelVolume *v : mo->volumes) model_parts += v->is_model_part();
++            if (model_parts <= 1) throw AgentError("invalid_state", "can't remove the object's only printable part", "part", "Delete the object with object_delete instead.");
++        }
++        Plater::TakeSnapshot snapshot(&p, "Delete Subobject");
++        if (!wxGetApp().obj_list()->del_subobject_from_object(int(id), part, itVolume))
++            throw AgentError("failed", "the part could not be removed");
++        wxGetApp().obj_list()->changed_object(int(id));
++        return agent_object_json(id);
++    });
++
+     // ---------------- arrange / orient (UI jobs; wait for them)
+     agent_add_tool(s, "arrange", [](const AgentArgs &a) -> AgentReply {
+         bool   one_plate = a.has("plate");
+diff --git a/src/slic3r/GUI/AgentToolsPresets.cpp b/src/slic3r/GUI/AgentToolsPresets.cpp
+index 2f0f5b3..532a55c 100644
+--- a/src/slic3r/GUI/AgentToolsPresets.cpp
++++ b/src/slic3r/GUI/AgentToolsPresets.cpp
+@@ -585,6 +585,15 @@ void register_agent_tools_presets(AgentServer &s)
+         const json  &vals = a.get("values");
+         if (!vals.is_object() || vals.empty()) throw AgentError("invalid_param", "`values` must be {key: value, ...}", "values");
+         ModelObject *mo = p.model().objects[id];
++        // `part`: a part/modifier of the object (its own settings, e.g. denser infill inside a modifier).
++        ModelVolume *mv = nullptr;
++        if (a.has("part")) {
++            int part = a.int_or("part", -1);
++            if (part < 0 || part >= int(mo->volumes.size()))
++                throw AgentError("invalid_param", "no part " + std::to_string(part), "part", "Part indices are listed under parts in project_objects.");
++            mv = mo->volumes[part];
++        }
++        ModelConfigObject &target = mv ? mv->config : mo->config;
+         const DynamicPrintConfig &global = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+         std::vector<std::pair<std::string, std::unique_ptr<ConfigOption>>> parsed;
+         for (auto it = vals.begin(); it != vals.end(); ++it) {
+@@ -592,18 +601,20 @@ void register_agent_tools_presets(AgentServer &s)
+             // object settings are process settings (plus the object's filament)
+             if (!global.has(key) && key != "extruder")
+                 throw AgentError("invalid_param", key + " can't be set per object", key, "Per-object settings are process settings.");
+-            const ConfigOption *cur = mo->config.has(key) ? mo->config.option(key) : global.option(key);
++            const ConfigOption *cur = target.has(key) ? target.option(key) : (mo->config.has(key) ? mo->config.option(key) : global.option(key));
+             parsed.emplace_back(key, parse_value(key, it.value(), cur));
+         }
+         Plater::TakeSnapshot snapshot(&p, "Change Option " + vals.begin().key());
+-        for (auto &kv : parsed) mo->config.set_key_value(kv.first, kv.second->clone());
+-        mo->config.touch();
+-        wxGetApp().obj_list()->object_config_options_changed({mo, nullptr});
++        for (auto &kv : parsed) target.set_key_value(kv.first, kv.second->clone());
++        target.touch();
++        wxGetApp().obj_list()->object_config_options_changed({mo, mv});
+         wxGetApp().obj_list()->changed_object(int(id));
+         wxGetApp().params_panel()->notify_object_config_changed();
+         json ov = json::object();
+-        for (const std::string &k : mo->config.keys()) ov[k] = option_json(mo->config.option(k));
+-        return json{{"id", id}, {"overrides", ov}};
++        for (const std::string &k : target.keys()) ov[k] = option_json(target.option(k));
++        json r = {{"id", id}, {"overrides", ov}};
++        if (mv) r["part"] = a.int_or("part", -1);
++        return r;
+     });
+ 
+     agent_add_tool(s, "object_settings_reset", [](const AgentArgs &a) -> AgentReply {
+-- 
+2.54.0 (Apple Git-157)
+
