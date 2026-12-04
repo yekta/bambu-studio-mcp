@@ -69,3 +69,21 @@ done by the user or by an agent with vision/computer-use (demonstrated).
 - Cloud *print dispatch* works through the signed app relay (proven on a real printer). Bambu
   deliberately requires their signed component for that one step; we use the user's own installed,
   signed, logged-in Bambu Studio for it — nothing patched or forged.
+
+## Update (2026-12-04 12:55): one-call cloud print and print control, both verified live
+- `print_cloud {printer, confirm}`: slices + exports in our app, opens the file in the signed
+  Bambu Studio, presses Print plate, OCRs the Send dialog and requires an EXACT match of the
+  printer name line and the model line (names can be prefixes: "printer" vs "printer-mini"),
+  presses Send, watches the upload, confirms the job on the printer, closes the signed app.
+  Verified: A1 mini job started in ~30 s.
+- `printer_control {id, action: pause|resume|stop, confirm}`: tries our app first. CORRECTION:
+  Bambu refuses print-job commands (pause/resume/stop) from unsigned apps too (plugin −2);
+  simple controls (light, temps, fans) do work from our app. When refused, the tool relays
+  through the signed app: Device tab → OCR must show exactly the printer and its job → presses
+  the control by accessibility → answers the stop confirmation inside the verified dialog →
+  confirms the new state on the printer. Verified: stop in ~20 s, printer reported FAILED.
+- Bugs found and fixed during the tests: dialogs live on window layer 8 (helper now lists
+  them); substring printer match (now exact); the confirmation's Yes/No aren't exposed to
+  accessibility, so an area lookup picked a main-window button behind it (now clicks inside
+  the verified dialog).
+- These two relays move the real mouse briefly and bring the signed app to the front.
