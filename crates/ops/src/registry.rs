@@ -203,9 +203,51 @@ pub fn unknown_tool_message(name: &str) -> String {
 }
 
 /// Run an operation with JSON arguments.
+/// Printers no state-changing tool may touch (app_data()/protected_printers.json).
+fn protected_printers() -> Vec<(String, String)> {
+    // Always the user's main data dir as well as the current one (tests run with BAMBU_AGENT_DATA).
+    let mut paths = vec![bambu_core::paths::app_data().join("protected_printers.json")];
+    if let Ok(home) = std::env::var("HOME") {
+        paths.push(std::path::PathBuf::from(home).join("Library/Application Support/BambuAgentStudio/protected_printers.json"));
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        let v: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        if let Some(a) = v["protected"].as_array() {
+            out.extend(a.iter().map(|p| (p["serial"].as_str().unwrap_or("").to_string(), p["name"].as_str().unwrap_or("").to_string())));
+        }
+    }
+    out
+}
+
+/// Tools that change a printer's state (everything in printer/print/calib that isn't a read).
+fn changes_printer(op: &Op) -> bool {
+    const READS: &[&str] = &["printer_list", "printer_status", "printer_files", "printer_camera", "print_job_status", "print_history", "calib_list", "calib_results"];
+    matches!(op.group, "printer" | "print" | "calib") && !READS.contains(&op.tool_name().as_str()) && op.tool_name() != "printer_select"
+}
+
+/// Refuse state-changing printer tools aimed at a protected printer, or not aimed at any
+/// printer explicitly (they would fall back to whichever printer is selected).
+fn guard_printer(op: &Op, args: &Value) -> Result<(), OpError> {
+    if !changes_printer(op) {
+        return Ok(());
+    }
+    let target = args.get("id").or_else(|| args.get("printer")).and_then(Value::as_str).map(str::to_string);
+    let Some(target) = target else {
+        return Err(OpError::new("printer_required", format!("{} changes a printer's state, so it must name the printer explicitly", op.tool_name())).with_hint("Pass the printer's id (serial) from printer_list."));
+    };
+    for (serial, name) in protected_printers() {
+        if target.eq_ignore_ascii_case(&serial) || (!name.is_empty() && target.eq_ignore_ascii_case(&name)) {
+            return Err(OpError::new("protected_printer", format!("{target} is protected: no tool may change its state")).with_hint("The user has forbidden any command to this printer. Use another printer."));
+        }
+    }
+    Ok(())
+}
+
 pub fn run(ctx: &Ctx, op: &Op, args: &Value) -> Result<OpOutput, OpError> {
     let a = Args { op, value: args };
     a.validate()?;
+    guard_printer(op, args)?;
     let in_app = match op.mode {
         Mode::Local => false,
         Mode::App => true,
