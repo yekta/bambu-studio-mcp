@@ -4,3 +4,4 @@
 .DS_Store
 *.gcode
 /scratch/
+/node-cache/
