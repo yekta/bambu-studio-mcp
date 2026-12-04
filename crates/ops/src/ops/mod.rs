@@ -3,6 +3,7 @@
 use crate::registry::Op;
 
 pub mod app;
+pub mod cloud;
 pub mod device;
 pub mod prep;
 pub mod project;
@@ -13,6 +14,7 @@ pub fn all() -> Vec<Op> {
     v.extend(project::ops());
     v.extend(prep::ops());
     v.extend(device::ops());
+    v.extend(cloud::ops());
     v
 }
 

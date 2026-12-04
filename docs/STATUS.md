@@ -46,3 +46,26 @@ The verdict on route 1 decides the shape of the final `bambu print send` cloud f
 The plugin is never patched or impersonated (its anti-tamper rejects that anyway, and forging
 Bambu's signed-app identity is out). Cloud dispatch goes through either a clean native
 reimplementation from the user's own credentials, or Bambu's own signed software.
+
+## CLOUD DISPATCH — PROVEN WORKING (via the signed-app relay), 2026-12-04 04:52
+A full cloud print was dispatched and verified end to end:
+1. Our fork (driven by the `bambu` CLI) sliced a 12 mm cube for the A1 mini and exported the
+   printer-ready `.gcode.3mf`.
+2. The genuine signed Bambu Studio opened it and dispatched it **over the Bambu cloud** —
+   "Sending print job through cloud service" completed with **no signature error** (the thing that
+   blocks our fork does not block the signed app).
+3. The A1 mini (idle, serial 0300AAAAAAAAAAA) received the job and entered calibration (layer 0).
+4. Cancelled during calibration — nothing extruded, plate clean (printer went to FAILED/idle).
+
+So **cloud printing by an agent works today**: our CLI/MCP does all the prep and slicing; the one
+step Bambu forces through their signed software (the final dispatch) runs in the genuine Bambu
+Studio that's already installed and logged in. The `print_cloud` tool slices + exports + opens the
+signed app ready to send; the final Send (verify the printer, click Send) is the Bambu-gated step —
+done by the user or by an agent with vision/computer-use (demonstrated).
+
+## Bottom line
+- Agents fully control prepare, slice, settings, status, and cloud monitoring + pause/stop/temps —
+  directly, via CLI/MCP. No LAN.
+- Cloud *print dispatch* works through the signed app relay (proven on a real printer). Bambu
+  deliberately requires their signed component for that one step; we use the user's own installed,
+  signed, logged-in Bambu Studio for it — nothing patched or forged.
