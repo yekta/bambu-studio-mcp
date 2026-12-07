@@ -1,0 +1,34 @@
+From 7d1b2d793a72e7fc38d214fa7e967a6c443b28b9 Mon Sep 17 00:00:00 2001
+From: yekta <ngyekta@gmail.com>
+Date: Tue, 8 Dec 2026 00:29:18 +0300
+Subject: [PATCH] Agent tools: preset_select kind=printer accepts a model name
+ ("Bambu Lab A1" picks its 0.4 nozzle preset), as the tool description says
+
+---
+ src/slic3r/GUI/AgentToolsPresets.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/slic3r/GUI/AgentToolsPresets.cpp b/src/slic3r/GUI/AgentToolsPresets.cpp
+index 532a55c..7d0a182 100644
+--- a/src/slic3r/GUI/AgentToolsPresets.cpp
++++ b/src/slic3r/GUI/AgentToolsPresets.cpp
+@@ -60,6 +60,16 @@ std::string resolve_preset_name(Preset::Type t, const std::string &name)
+     if (c.find_preset(name, false)) return name;
+     std::string n = wxGetApp().preset_bundle->get_preset_name_by_alias(t, name);
+     if (c.find_preset(n, false)) return n;
++    if (t == Preset::TYPE_PRINTER) {
++        // A model name ("Bambu Lab A1 mini"): its system preset for the 0.4 nozzle, else its first nozzle.
++        const Preset *first = nullptr;
++        for (const Preset &p : c.get_presets()) {
++            if (!p.is_system || !boost::iequals(p.config.opt_string("printer_model"), name)) continue;
++            if (p.config.opt_string("printer_variant") == "0.4") return p.name;
++            if (!first) first = &p;
++        }
++        if (first) return first->name;
++    }
+     throw AgentError("not_found", std::string("no ") + kind_name(t) + " preset named \"" + name + "\"", "name",
+                      std::string("List them with preset_list {\"kind\": \"") + kind_name(t) + "\"}.");
+ }
+-- 
+2.54.0 (Apple Git-157)
+
