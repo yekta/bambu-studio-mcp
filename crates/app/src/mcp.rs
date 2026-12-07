@@ -8,6 +8,8 @@ use std::io::{BufRead, Write};
 
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"];
 const INSTRUCTIONS: &str = include_str!("mcp_instructions.md");
+/// Server icon (MCP 2025-11-25 `serverInfo.icons`), sent inline as a data URI.
+const ICON_SVG: &str = include_str!("../assets/favicon.svg");
 
 pub fn serve(headless: bool) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
@@ -51,7 +53,16 @@ impl Server {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "bambu", "title": "Bambu Studio (agent edition)", "version": bambu_ops::VERSION },
+                    "serverInfo": {
+                        "name": "bambu",
+                        "title": "Bambu Studio (agent edition)",
+                        "version": bambu_ops::VERSION,
+                        "icons": [{
+                            "src": format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(ICON_SVG)),
+                            "mimeType": "image/svg+xml",
+                            "sizes": ["any"],
+                        }],
+                    },
                     "instructions": INSTRUCTIONS,
                 }))
             }
