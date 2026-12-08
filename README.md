@@ -54,4 +54,4 @@ cargo build --release                              # bambu-studio
 
 Needs the official Bambu Studio installed in /Applications (signed relay; slicing resources).
 
-License: AGPL-3.0 (as Bambu Studio).
+License: AGPL-3.0-or-later (as Bambu Studio), see [LICENSE](LICENSE).
