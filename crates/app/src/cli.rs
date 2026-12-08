@@ -1,13 +1,13 @@
-//! The command line: `bambu <group> <verb> [--field value]... [--json '{...}']`,
-//! `bambu call <tool> '<json>'`, `bambu tools`. Calls go to the running app when
+//! The command line: `bambu-studio <group> <verb> [--field value]... [--json '{...}']`,
+//! `bambu-studio call <tool> '<json>'`, `bambu-studio tools`. Calls go to the running app when
 //! there is one (live mode), else run in this process.
 use bambu_ops::{Ctx, OpError, Session, registry};
 use serde_json::{Value, json};
 
 pub fn usage() -> String {
     let mut s = String::from(
-        "bambu: Bambu Studio for agents and humans.\n\n\
-         USAGE\n  bambu                      open the app (Bambu Studio Agent)\n  bambu mcp [--headless]     run the MCP server on stdio\n  bambu <group> <verb> [--field value]... [--json '{...}']\n  bambu call <tool> ['{json args}']\n  bambu tools                every tool with its JSON schema\n  bambu <group> <verb> --help\n\nCommands act on the app's window (opened when needed); printer commands also work without it.\n\nCOMMANDS\n",
+        "bambu-studio: Bambu Studio for agents and humans.\n\n\
+         USAGE\n  bambu-studio                   open the app (Bambu Studio Agent)\n  bambu-studio mcp [--headless]  run the MCP server on stdio\n  bambu-studio <group> <verb> [--field value]... [--json '{...}']\n  bambu-studio call <tool> ['{json args}']\n  bambu-studio tools             every tool with its JSON schema\n  bambu-studio <group> <verb> --help\n\nCommands act on the app's window (opened when needed); printer commands also work without it.\n\nCOMMANDS\n",
     );
     let mut last = "";
     for op in registry::all() {
@@ -21,7 +21,7 @@ pub fn usage() -> String {
 }
 
 fn op_help(op: &registry::Op) -> String {
-    let mut s = format!("bambu {} {}  (MCP tool: {})\n\n{}\n\nFIELDS\n", op.group, op.verb, op.tool_name(), op.full_description());
+    let mut s = format!("bambu-studio {} {}  (MCP tool: {})\n\n{}\n\nFIELDS\n", op.group, op.verb, op.tool_name(), op.full_description());
     for f in &op.fields {
         s.push_str(&format!("  --{:<20} {}{} {}\n", f.name, f.schema.get("type").and_then(Value::as_str).unwrap_or("json"), if f.required { " (required)" } else { "" }, f.description));
     }
@@ -48,7 +48,7 @@ pub fn run(args: Vec<String>) -> i32 {
     }
     let (op, mut rest): (&registry::Op, Vec<String>) = if args[0] == "call" {
         let Some(name) = args.get(1) else {
-            eprintln!("bambu call <tool> ['{{json}}']");
+            eprintln!("bambu-studio call <tool> ['{{json}}']");
             return 2;
         };
         match registry::by_tool_name(name) {
@@ -57,7 +57,7 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     } else {
         let verb = args.get(1).map(String::as_str).unwrap_or("");
-        // `bambu <group> <verb>`, or a one-word tool (`bambu slice`, `bambu undo`).
+        // `bambu-studio <group> <verb>`, or a one-word tool (`bambu-studio slice`, `bambu-studio undo`).
         let two_word = if verb.is_empty() || verb.starts_with('-') { None } else { registry::by_group_verb(&args[0], verb) };
         match two_word.or_else(|| registry::by_tool_name(&args[0])) {
             Some(op) => {

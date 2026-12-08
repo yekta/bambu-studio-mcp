@@ -1,7 +1,7 @@
 // Prints the window ids (largest first) of on-screen windows owned by processes whose name matches argv[1].
 import CoreGraphics
 import Foundation
-let name = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "bambu"
+let name = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "bambu-studio"
 let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
 var out: [(Int, Double)] = []
 for w in list {

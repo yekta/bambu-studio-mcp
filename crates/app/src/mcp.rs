@@ -54,7 +54,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": {
-                        "name": "bambu",
+                        "name": "bambu-studio",
                         "title": "Bambu Studio (agent edition)",
                         "version": bambu_ops::VERSION,
                         "icons": [{

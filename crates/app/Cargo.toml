@@ -1,12 +1,12 @@
 [package]
-name = "bambu"
+name = "bambu-studio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "CLI and MCP server for Bambu Agent Studio (a fork of Bambu Studio) and Bambu Lab printers."
 
 [[bin]]
-name = "bambu"
+name = "bambu-studio"
 path = "src/main.rs"
 
 [dependencies]

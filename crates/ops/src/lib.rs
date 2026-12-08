@@ -59,7 +59,7 @@ impl Ctx {
         }
         if g.is_none() {
             if !self.auto_launch {
-                return Err(OpError::new("app_not_running", format!("`{tool}` needs the Bambu Studio Agent app, which isn't running")).with_hint("Call app_open (or run `bambu app`) first."));
+                return Err(OpError::new("app_not_running", format!("`{tool}` needs the Bambu Studio Agent app, which isn't running")).with_hint("Call app_open (or run `bambu-studio app`) first."));
             }
             *g = Some(live::AppClient::launch()?);
         }

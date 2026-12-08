@@ -27,7 +27,7 @@ pub fn ops() -> Vec<Op> {
             group: "printer",
             verb: "list",
             summary: "The user's printers with their live state",
-            description: "Each: id (serial; what every bambu printer tool takes), dashboard_id (the id the bambu-dashboard MCP uses for the same printer: its dedicated camera and fan), name, model, online, connection (cloud / lan), state (idle, running, pause, finish, failed...), progress %, remaining minutes, current task, and whether it is the one selected in the Device tab. Always identify printers from this list; never assume which is which.",
+            description: "Each: id (serial; what every bambu-studio printer tool takes), dashboard_id (the id the bambu-dashboard MCP uses for the same printer: its dedicated camera and fan), name, model, online, connection (cloud / lan), state (idle, running, pause, finish, failed...), progress %, remaining minutes, current task, and whether it is the one selected in the Device tab. Always identify printers from this list; never assume which is which.",
             fields: vec![],
             mutates: false,
             destructive: false,

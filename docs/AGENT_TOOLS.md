@@ -1,7 +1,7 @@
 # Agent tools contract (C++ app side)
 
 The forked Bambu Studio (`BambuStudio/`, branch `agent-control`) runs an **AgentServer**
-(`src/slic3r/GUI/AgentServer.{hpp,cpp}`) on 127.0.0.1. The Rust `bambu` binary (CLI + MCP)
+(`src/slic3r/GUI/AgentServer.{hpp,cpp}`) on 127.0.0.1. The Rust `bambu-studio` binary (CLI + MCP)
 is the front door: it documents and validates each tool, then calls the app with the same
 tool name and the same JSON args. This file is the contract between the two.
 
@@ -86,5 +86,5 @@ by `project_objects` (also return `name`); plates by `plate` = 0-based index; fi
 | print_job_status | – | upload/print job progress |
 
 ## Names are final
-The tool names above are exactly the Rust registry names (`bambu ops list`). The Rust side
+The tool names above are exactly the Rust registry names (`bambu-studio ops list`). The Rust side
 validates args against its schema before calling the app; the app should still validate.
