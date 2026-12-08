@@ -225,7 +225,7 @@ pub fn ops() -> Vec<Op> {
             group: "print",
             verb: "history",
             summary: "The user's print history from the Bambu cloud (works without the app)",
-            description: "Newest first: task id, title, printer (serial, name, model), status (printing / finished / failed / created), start and end time (UTC, RFC 3339), duration, estimated time, filament weight (g) and length (m), plate, bed type, cover image URL (valid ~30 min), MakerWorld design id. `printer` filters by serial or name (server side); `status` filters the fetched entries (up to 10 pages are scanned to fill `limit`). Uses the saved cloud session (bambu account login).",
+            description: "Newest first: task id, title, printer (serial, name, model), status (printing / finished / failed / created), start and end time (UTC, RFC 3339), duration, estimated time, filament weight (g) and length (m), plate, bed type, cover image URL (valid ~30 min), MakerWorld design id. `printer` filters by serial or name (server side); `status` filters the fetched entries (up to 10 pages are scanned to fill `limit`). Uses the saved cloud session (bambu-studio account login).",
             fields: vec![
                 opt("limit", json!({"type": "integer", "minimum": 1, "maximum": 100}), "How many tasks (default 20, max 100)."),
                 opt("offset", json!({"type": "integer", "minimum": 0}), "Skip this many (newest first) for paging; with `status` it counts unfiltered entries."),
@@ -255,16 +255,16 @@ fn status_name(code: i64) -> &'static str {
 
 fn cloud() -> Result<bambu_net::cloud::Cloud, OpError> {
     let c = bambu_net::cloud::Cloud::load_saved().ok_or_else(|| {
-        OpError::new("not_logged_in", "no saved Bambu cloud session").with_hint("Sign in once with `bambu account login` (or account_login in the app).")
+        OpError::new("not_logged_in", "no saved Bambu cloud session").with_hint("Sign in once with `bambu-studio account login` (or account_login in the app).")
     })?;
     if c.session_info().expired {
-        return Err(OpError::new("session_expired", "the saved Bambu cloud session has expired").with_hint("Sign in again with `bambu account login`."));
+        return Err(OpError::new("session_expired", "the saved Bambu cloud session has expired").with_hint("Sign in again with `bambu-studio account login`."));
     }
     Ok(c)
 }
 
 fn net_err(e: bambu_net::Error) -> OpError {
-    OpError::new("cloud_error", format!("Bambu cloud request failed: {e}")).with_hint("Check the network; if it says unauthorized, sign in again (`bambu account login`).")
+    OpError::new("cloud_error", format!("Bambu cloud request failed: {e}")).with_hint("Check the network; if it says unauthorized, sign in again (`bambu-studio account login`).")
 }
 
 fn secs_between(a: &str, b: &str) -> Option<i64> {

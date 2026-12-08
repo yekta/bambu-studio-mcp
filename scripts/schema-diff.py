@@ -15,7 +15,7 @@ for i,(pos,name) in enumerate(idx):
     if re.search(r'agent_plate_index\(\s*a\s*\)', block): keys.add("plate")
     if 'require_confirm' in block: keys.add("confirm")
     cpp.setdefault(name, set()).update(keys)
-tools = json.loads(subprocess.check_output(["./target/release/bambu","tools"]))
+tools = json.loads(subprocess.check_output(["./target/release/bambu-studio","tools"]))
 rust = {t["name"]: set(t["inputSchema"].get("properties",{}).keys()) for t in tools}
 missing = {}
 for name, keys in sorted(cpp.items()):

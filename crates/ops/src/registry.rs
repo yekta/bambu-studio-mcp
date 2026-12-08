@@ -1,6 +1,6 @@
 //! The operation registry: every function of the app, with its JSON input schema
-//! and handler. The GUI, the CLI (`bambu <group> <verb>`), the MCP server
-//! (`bambu mcp`, tool `<group>_<verb>`) and the live bridge all run these.
+//! and handler. The GUI, the CLI (`bambu-studio <group> <verb>`), the MCP server
+//! (`bambu-studio mcp`, tool `<group>_<verb>`) and the live bridge all run these.
 use crate::{Ctx, error::OpError};
 use serde_json::{Value, json};
 

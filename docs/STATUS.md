@@ -1,7 +1,7 @@
 # Status — agent control of Bambu printers
 
-## What works right now (verified live through the `bambu` CLI and MCP)
-The fork of Bambu Studio runs a control server; the `bambu` binary is the CLI and MCP
+## What works right now (verified live through the `bambu-studio` CLI and MCP)
+The fork of Bambu Studio runs a control server; the `bambu-studio` binary is the CLI and MCP
 server that drives it. Verified end-to-end tonight:
 
 - **App control:** `app_status`, `ui_tab`, `ui_screenshot`, opens on demand, logged into the
@@ -14,7 +14,7 @@ server that drives it. Verified end-to-end tonight:
   HMS errors), live state.
 - **Printer control over the cloud (signed commands, work from the fork):** pause / resume / stop,
   temperatures, fans, speed level, light.
-- **MCP:** `bambu mcp` serves ~66 tools with agent-facing descriptions, schemas, validation and
+- **MCP:** `bambu-studio mcp` serves ~66 tools with agent-facing descriptions, schemas, validation and
   hint-bearing errors. `initialize` ships concise usage instructions.
 
 So an agent can already do everything up to, and including monitoring/controlling a running print —
@@ -40,7 +40,7 @@ Two routes, pursued in parallel:
    OrcaSlicer): our tooling slices and exports the ready file; the genuine signed Bambu Studio —
    already installed and logged in on this machine — performs the cloud dispatch. No patching.
 
-The verdict on route 1 decides the shape of the final `bambu print send` cloud flow.
+The verdict on route 1 decides the shape of the final `bambu-studio print send` cloud flow.
 
 ## Hard line held
 The plugin is never patched or impersonated (its anti-tamper rejects that anyway, and forging
@@ -49,7 +49,7 @@ reimplementation from the user's own credentials, or Bambu's own signed software
 
 ## CLOUD DISPATCH — PROVEN WORKING (via the signed-app relay), 2026-12-04 04:52
 A full cloud print was dispatched and verified end to end:
-1. Our fork (driven by the `bambu` CLI) sliced a 12 mm cube for the A1 mini and exported the
+1. Our fork (driven by the `bambu-studio` CLI) sliced a 12 mm cube for the A1 mini and exported the
    printer-ready `.gcode.3mf`.
 2. The genuine signed Bambu Studio opened it and dispatched it **over the Bambu cloud** —
    "Sending print job through cloud service" completed with **no signature error** (the thing that
